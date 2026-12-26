@@ -143,7 +143,7 @@ function room(delay, overlap = false) {
   return { events, node };
 }
 test("off-grid loudspeaker echo with a second reflection", () => {
-  for (const lag of [2787, 8322, 12003]) {
+  for (const lag of [2787, 8322, 12003, 21309]) {
     const { events } = room(lag);
     assert.ok(!events.some((x) => x.cut), "false interruption at delay " + lag);
     assert.ok(events.some((x) => x.event === "echo"));
@@ -229,6 +229,23 @@ test("live lead covers a 1100ms provider handoff without skipping input or sampl
   assert.equal(events.filter((x) => x.mic).length, 185);
 });
 
+test("a drained acknowledgement still primes narration against late packets", () => {
+  const { run, send, events } = device(24000);
+  send({
+    gen: 0,
+    job: "",
+    stream: true,
+    samples: new Int16Array(4800).fill(1000),
+  });
+  run(600);
+  const story = { gen: 1, job: "j", stream: true, liveStory: true, section: 0 };
+  send({ ...story, samples: new Int16Array(7200).fill(2000) });
+  run(1000);
+  send({ ...story, samples: new Int16Array(24000).fill(2000) });
+  const played = run(1200);
+  assert.ok(played.slice(4000).every((x) => x > 0));
+  assert.equal(events.filter((x) => x.drained).length, 1);
+});
 test("a small underrun does not reapply the entire startup delay", () => {
   const { run, send } = device(24000);
   const push = (gen) =>

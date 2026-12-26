@@ -49,3 +49,27 @@ The prepared 15-minute narration check reached the ending on Gemini 4 Live with 
 ## Duplex review
 
 The on-demand test demonstrated a single interruption, a reply after the question ended and a resume cursor within 185 ms of the pre-question sample. Startup, pacing and every-passage verification are still open. Later runs found separate writer issues. See TEST_REPORT.md for the build-by-build results. Incomplete readings have bounded recovery. Retry writing is available for failed jobs with the same selected model. A truncation retry can use additional quota. Credential and quota failures are never treated as a reason to change models.
+
+## Spoken recovery follow-up
+
+The session keeps the pending narration tool available across side conversations when the provider permits. Explicit resume tools take priority. A bounded, in-memory listener transcript can recover an unambiguous resume command on an open stream. Cancelled provider tool IDs are discarded. A silent script delivery is retried once before pausing. Quick Start fiction may use a locally checked opening from the outline response. That opening receives planning-time self-review and local structural checks, without a separate editor request. Other fiction drafts still require editorial approval. The four-minute live interruption case passed. The longer writer failure and startup latency require further live validation. See TEST_REPORT.md.
+
+## 2026-12-27 web research
+
+The selected NVIDIA writer plans terms, reviews public evidence, can refine the search once, and selects references by passage ID. Katha ranks paragraphs, reads related chapters, filters Wikipedia, labels excerpts and maps selected episodes to source entries. This is a bounded Rust workflow modeled on documented search techniques. It has no access to ChatGPT internal search services. Public results may be empty even for HTTP 200. Google Custom Search needs a separately configured existing search engine and appropriate key authorization. It was not exercised here. Do not assume Google or DuckDuckGo coverage.
+
+## 2026-12-27 research reader
+
+Implemented parallel Exa discovery, a temporary browser for script-driven pages, two levels of ranked chapter navigation, text PDF extraction with page numbers, and an overall page-reading deadline. The app still uses the selected NVIDIA writer and one Gemini Live session. No additional voice model, permanent browser profile or separate server is required. Search coverage depends on publisher access and available public search tools. The reader cannot unlock scanned, paywalled or challenge-protected sources.
+
+## 2026-12-27 model-directed web research
+
+The selected NVIDIA model chooses semantic or broad search, opens batches of pages and discovered links, evaluates excerpts, then selects read sources or reports insufficient support. The same agent handles factual story jobs and delegated web, news and scripture lookups. The previous fixed crawler and separate episode retry were removed. Rust bounds decisions, read time and destinations. The diagnostic panel records the chosen action categories. See README for limits and privacy. This is a custom read-only research agent with no desktop access or OpenMausBot dependency.
+
+## 2026-12-27 automatic story workflow
+
+The server now stores a typed brief, optional private document and assistant alignment markers in migration 0006. A supplied text overrides web research, and reading the actual wording requires explicit best-effort acceptance. The longer fiction opening goes through the editor. Selected NVIDIA research decisions receive public URLs and stable IDs. Before a factual outline, a separate coverage check identifies actual passages for the setup, actions, resolution and significance. Rust resolves editor citations and discards invented locators. A story can still fail if critical facts or narration cannot be verified. The queue allows a newer job to take priority after a saved section.
+
+Current questions use bounded, observed script prefixes and earlier completed claims. A timing estimate can undercount recent words. Reconnecting to a resumable session preserves the original pending tool. A disconnected client can request its most recent active replay again. Fresh sessions cannot manufacture pending provider calls. Relative seek uses measured audio lengths where known and nominal lengths for future sections. If the saved prefix and script cannot be aligned, exact recovery cannot be promised.
+
+Review TEST_REPORT.md for the live attempts and unresolved long-form issues. Browser audio timing is an estimate. Physical room echo, external devices and iPhone behavior still require device testing.

@@ -172,3 +172,118 @@ Later changes addressed the extra buffer delay, paused after a repeated near-emp
 Offline verification included cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (25 passed, four opt-in tests excluded), cargo build --release --locked, npm.cmd run lint, npm.cmd run build and npm.cmd test (12 passed). Regression fixtures cover a 12.28 s interrupted prefix across restart, voice isolation, a truncated ending, an 81-word near-empty turn, repeated provider handoffs, a question with a mid-sentence pause, late microphone frames, continuity recovery and retry limits. Simulated overlap and recovery scripts exercise both model configurations. The database reports migration 5 successful.
 
 Final browser checks passed with npm.cmd run e2e (six Playwright scenarios), node tests/overlap.mjs and node tests/recovery.mjs. The restarted service returned HTTP 200 on loopback.
+
+## 2026-12-26 live Hindi narration at d6f717b
+
+**Single-call acceptance failed.** The story reached its ending across two real provider calls. Gemini 4 Live and NVIDIA nvidia/nemotron-3.5-super-vl-120b-a12b ran in Quick Start. Headless Chromium used Microsoft David English voice fixtures through a virtual microphone and muted device output. Timing reflects browser AudioWorklet rendering. Physical echo, speaker latency, human comprehension, answer correctness and Bluetooth were untested.
+
+From web in PowerShell run `$env:KATHA_LIVE_CHECK='yes'` then `node tests/live15.mjs` with configured credentials. This consumes provider quota. The original fiction prompt requested 15 minutes in Hindi about Meera finding a hidden lake.
+
+- First call exited 1 with Narration stalled. First story PCM arrived 27.94 s after prompt onset and rendering began at 29.59 s. No separate acknowledgement was observed. The gap after passage 2 was 20.869 s and required a spoken reminder. Passage 3 failed transcript comparison. The cause of the mismatch is unknown.
+- At about 7 min 12 s of narration the question about Meera triggered one local cut signal after 188 ms. First conversation PCM arrived 9.09 s after injection, later than the 8.64 s question fixture measured separately. The spoken resume request and two retries produced no further tracked story playback. All 15 scripts completed.
+- For recovery only, a temporary copy preserved the test scripts, sample counts and interrupted prefix with its saved cursor before harness cleanup. An in-memory variant of prepared mode selected that copy, spoke the resume prompt, disabled the second interruption and checked passages 8 through 15. This separate test exited 0. Playback began at sample 301657 of passage 8 at 24 kHz, matching the saved position. Regenerated word alignment remains approximate. All eight passages verified, with 479.811 s rendered, a 45 ms maximum measured gap, zero reported underruns or overruns and no reminders. Final position matched 1056960 of 1056960 samples.
+- Combined story length was 912.20 s (1.36% over target), consistent with the rounded first playback counter plus recovery. 14 of 15 passages verified. The second call does not establish same-call resume. The temporary copy was removed, the call ended and loopback returned HTTP 200.
+
+## Live recovery and writer follow-up
+
+Used the configured Gemini 4 Live and NVIDIA Nemotron 3.5 Super VL. Both calls used real-time headless Chromium, a synthetic English listener and Hindi narration. Device output was muted. All positions below are worklet measurements, with the last pre-question server-bound cursor used for the resume comparison. They do not prove acoustic playback.
+
+- From web, set `$env:KATHA_LIVE_CHECK='yes'` and run `node tests/live15.mjs`. This paid run exited 1. First story render was 28.906 s from request onset. Seven consecutive passages verified and no gap above 150 ms was reported. At about 351 s of narration, a local cut took 182 ms. The next draft failed the missing-or-repeated check after eight passages had been written. The harness ended while the question was pending. No resume or ending result. Subsequently changed the opening length threshold for longer fiction, removed exact duplicate fiction paragraphs before review and added bounded corrective drafting. No completed 15-minute retest of these changes.
+- From web with the same opt-in, `node tests/live15.mjs --short` exited 0. A four-minute request yielded 221.956 s of narration (7.52 percent short) in one call. First conversation PCM arrived 5.812 s after request onset and first story render 17.107 s after onset, above the 15 s onset target. Acceptance-to-ack timing was not captured precisely. One cut at 175 ms. Question ended at 68.813 s, first response at 69.427 s. Caption checks found Meera and lake. Semantic accuracy and NVIDIA delegation of this particular reply were not established. Spoken resume at 77.180 s returned to passage two at 82.547 s. Sample difference (298633 minus 291232) / 24000 was 308 ms, including cursor reporting lag and speech before the cut. No extra prompt, disconnect, overrun or underrun. Maximum measured render gap 45 ms. Four of four transcript checks passed and final offset matched 1526400 samples. An echo event occurred without physical speaker feedback. Added stable-delay confirmation for ambiguous matches afterward. The final echo change was tested with fixtures only.
+
+Local checks included cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo test --locked (30 passed and four opt-in tests skipped), npm.cmd run lint, npm.cmd test (12 passed), npm.cmd run build and cargo build --release --locked. Vite reported ignored lucide-react use-client directives. The first npm.cmd run e2e attempt conflicted with the running app on port 9147. With the app stopped, all six passed. The browser scripts node tests/overlap.mjs and node tests/recovery.mjs used simulated providers for both model configurations. The real runs did not cover Gemini Live 1, physical speakers, Bluetooth, Safari, scripture research or 30–120 minute durations.
+
+## Quick Start latency follow-up
+
+From web with the local release running, set `$env:KATHA_LIVE_CHECK='yes'` and run `node tests/live15.mjs --startup` (uses provider quota). The fixture requests four minutes of original Hindi fiction in English and stops one second into passage two. Real Gemini 4 Live and NVIDIA Nemotron 3.5 Super VL, virtual microphone, muted Chromium. Speech boundaries use a waveform threshold. Playback uses the first positive AudioWorklet progress report and excludes call connection time. No physical output measurement.
+
+Final build passed one focused run. First render took 10.419 s from speech onset and 6.561 s from end of speech. The latter included 1.329 s to handoff, 3.475 s through script dispatch, 0.590 s until story PCM and 1.167 s to the first render report. First conversational PCM arrived 0.485 s after acceptance. Opening transcript verified, second passage automatic, 45 ms maximum gap, no underrun or overrun.
+
+Intermediate builds had real failures. The full --short run had a 15.685 s startup and 458 ms gap. Focused runs saw 22.331 s and 16.283 s startups, a 10.407 s startup with a 4.517 s transition gap, an incomplete outline and a 26.015 s startup after rejecting a 33-word opening. Fixes included immediate worker notification, direct Windows DPAPI, compact planning with one malformed-outline retry, accepting complete short scenes independently of WPM, correcting the next passage budget and buffering after acknowledgement. The final result is one observation, not a percentile. Long-story duration, researched stories, physical audio and other model combinations were not retested on the final build.
+
+Checks passed with cargo fmt, cargo test --locked (31 passed, four opt-in tests skipped), cargo clippy --all-targets --locked -- -D warnings, cargo build --release --locked, npm.cmd run lint, npm.cmd run build and npm.cmd test (13 passed).
+
+## 2026-12-27 real web retrieval and scripture tests
+
+- cargo test --locked passed 39 offline checks, with four opt-in checks excluded. cargo clippy --locked --all-targets -- -D warnings, npm.cmd run lint and npm.cmd run build passed.
+- cargo test --locked --test research public_web -- --ignored --nocapture passed for Chandrayaan-3, a Shiva Purana index and Lingodbhava. The final 17.70 s run checked non-Wikipedia publishers and required a page mentioning Brahma, Vishnu and the pillar together. Google responded without usable HTML results. DuckDuckGo also supplied zero candidates. Bing returned eight candidates and Yahoo Japan ten per query, before filtering. Counts are not evidence quality. Related pages were read on the scripture index. The opt-in Google Programmable Search connection was not configured or verified.
+- In web with the running local app and $env:KATHA_LIVE_CHECK='yes', node tests/delegation.mjs --scripture and node tests/delegation.mjs --scripture --story used typed Hindi requests through a real Gemini 4 Live session with NVIDIA Nemotron 3.5 Super VL. An initial list grouped events by scripture division. An initial story failed editorial review for repetition. After revising both, the list returned three individually indexed events and five research links in the sources sheet, with 11.91 seconds of provider audio beginning after 22.798 seconds. The separate test asked for duration, retrieved evidence, completed the writing job and generated 40.28 seconds of Hindi narration for a one-minute request. First story audio took 45.788 seconds. Output transcription matched the draft. Story research was checked through writer events, separate from the list discovery panel. Both timing targets missed. These tests measure generated audio only, without microphone or speaker playback. They do not independently validate every claim against a critical edition.
+- After these provider checks the deep link relevance threshold and duplicate URL ranking changed. The offline suite and live public-web test were rerun on that revision. No further paid provider calls were made.
+
+## 2026-12-27 reader regression
+
+- cargo test --locked passed 36 binary and eight integration tests. These included search-frame parsing, private destination and form restrictions, and a generated PDF round trip with invalid document rejection. The first overlapping integration build hit a locked test executable on Windows. Sequential reruns passed. cargo clippy --all-targets --locked -- -D warnings passed.
+- cargo test --locked --test research -- --ignored --nocapture --test-threads=1 passed both checks in 46.04 seconds. One test ran the installed browser on a controlled JavaScript-generated paragraph and chapter link. The other searched three real public queries. Exa returned five candidates per query. Bing and Yahoo Japan returned candidates, while Google HTML and DuckDuckGo yielded none. The result sets included the Indian government Chandrayaan PDF, Shiva Purana indexes and a linked account of Brahma and Vishnu. An earlier live run also extracted rendered ISRO content. Results and ordering can change. No CAPTCHA interaction was attempted.
+- Final regression passed cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (38 binary and 8 integration tests), cargo build --release --locked, npm.cmd run e2e in web (6 passed), git diff --check and HTTP GET / (200).
+- From web with $env:KATHA_LIVE_CHECK='yes', ran node tests/delegation.mjs --scripture and node tests/delegation.mjs --scripture --story using Gemini 4 Live and nvidia/nemotron-3.5-super-vl-120b-a12b. These were real provider calls via typed Hindi requests, measuring received PCM until turn end. No physical microphone, speaker or long-duration test. Timings include research, generation and network. The story clock starts after answering the duration question.
+- The first list returned two entries while announcing three. The revised extractor returned three entries twice. The first retry included two moments from one tale. After specifying independent arcs the last list returned three source-linked entries from five candidates, first PCM at 21.05 seconds. The harness checks source indices and counts, not factual correctness or narrative independence.
+- The first two story requests were rejected for coverage. After adding separate prose passages for assigned events the one-minute story passed transcript verification but generated only 18.22 seconds with first PCM at 23.46 seconds. Added sentence targets and optional pacing edits in the same review pass.
+- Final one-minute story retest completed with transcript verification, 47.80 seconds of generated narration and first PCM at 25.14 seconds. Both the 15-second start target and the 10 percent duration tolerance were missed. Transcript matching does not establish source accuracy or actual listening.
+
+## 2026-12-27 model-directed research regression
+
+- cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (39 binary and 8 integration passed, 6 ignored), cargo build --release --locked, npm.cmd run e2e from web (6 passed), git diff --check and local GET / (200). The initial compile found two test references to the removed selector. Updated them to test the readable-page rule. Agent fixtures exercise following links, duplicate searches and IDs, blocked evidence, unsupported tool calls and budgets.
+- cargo test --locked --test research -- --ignored --nocapture --test-threads=1 passed 2 in 41.58 seconds. The network test explicitly exercises both discovery tools and opens a sample of candidates. Read a rendered ISRO page, a government PDF, and Shiva Purana chapters. Google HTML and DuckDuckGo yielded no candidates here. The second test uses a controlled JavaScript fixture in Chromium.
+- From web with $env:KATHA_LIVE_CHECK='yes', node tests/delegation.mjs --scripture returned 3 entries from 2 selected sources. First answer PCM arrived at 6.262 seconds. With --scripture --story the duration question was asked and a one-minute Hindi Lingodbhava story returned 54.16 seconds of generated PCM. Transcript verification passed. First story PCM came 18.773 seconds after the duration reply, missing the 15-second target. The generated duration was 9.73 percent short. Story research runs in the job worker, so the harness's delegated and discovery counters only apply to the separate list test.
+- Both real tests used gemini-4-live and nvidia/nemotron-3.5-super-vl-120b-a12b. Action events showed semantic search, open sources and sources selected, about 3 seconds for the list and 7 seconds for the story based on whole-second timestamps. Neither required follow-up navigation or switching search tools. These are typed WebSocket requests and generated audio measurements. They do not prove factual correctness, physical playback, duplex performance or long-session stability.
+
+## 2026-12-27 story workflow acceptance
+
+The prompt in Downloads and the copy in this repository matched byte for byte. SQLx applied migration 0006 to the service database and isolated test databases. The service database reported success at version 6. The configured Gemini 4 Live and nvidia/nemotron-3.5-super-vl-120b-a12b preferences were preserved.
+
+### Live provider results during development
+
+The live browser checks used the installed service on localhost, a silent input stream, typed requests, muted Chromium output and the real AudioWorklet. Ack is the estimated first conversation render relative to accepted job arrival. First story is the first worklet progress observation relative to sending the request. Durations sum rendered sample increments. They exclude conversation and buffering. Gaps are differences between render reports after allowing for sample duration. The timing of changes at physical speakers is unknown.
+
+- First live20 run stopped before playback. Acknowledgement took about 483 ms. The draft returned invalid evidence references. Changed the long factual workflow to separate writing from editorial passage selection.
+- Second run rendered 302.03 seconds. Ack 567 ms, first render 52.010 s, maximum observed gap 304 ms. The typed Hindi interruption at five minutes received conversation audio. The Hinglish resume returned to section 7 at offset 546088, compared to 544104 before the question, a difference of 82.7 ms. The run did not establish answer correctness or delegation. Five sections matched the transcript and one did not. The writer stopped on section 9 because the evidence could not support the draft. The selected Hindi source covered the dispute, pillar and search for the limits but lacked clear support for worship.
+- Added independent coverage review with passage IDs. An early version that asked the editor to copy verbatim excerpts exhausted its decision limit. The revised opt-in evidence_live check passed after following links and selecting three related pages from one publisher. A keyword check found all four themes. This is not scholarly verification.
+- Third live20 run with the coverage check found markers of all four themes. Ack 612 ms, first render 32.200 s, max gap 45 ms. It stopped at 297.21 seconds before the interruption when the writer rejected section 8 as invalid or repetitive. Three sections matched their transcripts and two did not. Subsequently added pre-review formatting cleanup, exact paragraph deduplication, handling for unchanged editorial responses and re-verification of cleaned revisions. Transcript comparisons also handle joined and split words when the complete character sequence matches.
+- The one-minute live20 --fiction case returned 61.80 s of rendered narration, one verified ending, no public research events in the service database, and no evidence entries. Ack 630 ms, first render 14.991 s, maximum observed gap 45 ms.
+- live_default_smoke returned 84,961 generated samples from Gemini Live 1. This was an isolated real voice response, not a second 20-minute story. No model preference was changed.
+
+- Fourth live20 attempt acknowledged at about 447 ms but failed evidence coverage before narration after about 26 seconds. No live attempt verified the full 20 minutes or single ending.
+- Final change extends the independent NVIDIA review to all unique pages actually read, keeping the original shortlist first and retaining supporting pages when reducing the result to five. An offline regression test covers a resolution outside the shortlist. A fresh evidence_live check passed in 6.40 seconds with three pages and keyword matches for dispute, pillar, limits and worship. This check did not run the writer or voice pipeline. The full live test was not repeated after that change.
+
+### Independent tests
+
+The in-process Rust fixture uses 20 sections of 1,440,000 samples, records simulated playback at five minutes, asks a Hindi question about Brahma and Vishnu and resumes with a Hinglish request. It checks for no replay of the completed section, no ending in the question context, one ending and a total of 28,800,000 reported samples. A separate JavaScript fixture executes the actual worklet under accelerated time with a side conversation. Neither uses real speech recognition. Tests include measured seeking, interruption and repair across a restart, missing evidence, disabled URLs, orphan tool cancellation, empty queues and generation rejection.
+
+### Reproduction
+
+Run in PowerShell from the repository. Stop the local service before building the release executable and running Playwright, which starts a temporary service on the same port.
+
+```powershell
+Set-Location D:\Story_App
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo test --locked --test research -- --ignored --nocapture --test-threads=1
+Push-Location web
+npm.cmd run lint
+npm.cmd test
+npm.cmd run build
+Pop-Location
+cargo build --release --locked
+Push-Location web
+npm.cmd run e2e
+Pop-Location
+.\Start.ps1
+```
+
+In a separate shell with the service idle, run the browser recovery fixture. The remaining commands spend real provider quota. Run only within the desired budget.
+
+```powershell
+Set-Location D:\Story_App
+node web/tests/recovery.mjs
+$env:KATHA_LIVE_CHECK='yes'
+try {
+  cargo test --locked live_default_smoke -- --ignored --nocapture
+  cargo test --locked evidence_live -- --ignored --nocapture
+  node web/tests/live20.mjs --fiction
+  node web/tests/live20.mjs
+} finally { Remove-Item Env:KATHA_LIVE_CHECK }
+```
+
+### Final build checks
+- cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings and cargo test --locked passed. The Rust suite ran 50 binary and eight integration tests. Opt-in checks are reported separately. The Vite production build, frontend ESLint and 13 JavaScript tests passed. cargo build --release --locked passed. All six Playwright tests passed, including the attachment consent path. node web/tests/recovery.mjs passed both model configurations with a simulated WebSocket and device change.

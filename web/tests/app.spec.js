@@ -114,12 +114,14 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
     };
   });
   let frames = 0,
-    heard = false;
+    heard = false,
+    attachment;
   await page.routeWebSocket("**/live", (ws) => {
     ws.onMessage((m) => {
       if (typeof m !== "string") {
         frames++;
       } else if (JSON.parse(m).event === "first played") heard = true;
+      else if (JSON.parse(m).document) attachment = JSON.parse(m);
     });
     ws.send(JSON.stringify({ ready: true, state: "Listening" }));
     setTimeout(
@@ -140,6 +142,22 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
   await page.getByText("Voice & privacy").waitFor();
   await page.getByText("Start Live Voice Call").click();
   await expect.poll(() => heard && frames > 5).toBeTruthy();
+  await page.getByLabel("Keyboard", { exact: true }).click();
+  await page.getByLabel("Message", { exact: true }).fill("Read in one minute");
+  await page.getByText("Use my own text").click();
+  await page
+    .getByLabel("Story text", { exact: true })
+    .fill("The lantern at dusk.");
+  await page.getByRole("checkbox", { name: /word for/ }).check();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(
+    page.getByText(/confirm best-effort reading first/),
+  ).toBeVisible();
+  expect(attachment).toBeUndefined();
+  await page.getByRole("checkbox", { name: /I accept/ }).check();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => attachment?.document).toBe("The lantern at dusk.");
+  expect(attachment.consent && attachment.verbatim).toBeTruthy();
   await page.getByLabel("Mute", { exact: true }).click();
   await page.waitForTimeout(200);
   const n = frames;

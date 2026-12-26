@@ -11,7 +11,7 @@ try {
     () => !document.querySelector("button[aria-label='Settings']").disabled,
   );
   const result = await page.evaluate(
-    async ({ story, askOnly }) => {
+    async ({ story, askOnly, scripture }) => {
       const api = async (op, id) => {
         const r = await fetch("/api", {
           method: "POST",
@@ -22,6 +22,7 @@ try {
         return r.json();
       };
       const prefs = await api("state");
+      const prior = new Set((await api("history")).map((row) => row[0]));
       let ownJob = "";
       try {
         if (!prefs.google || !prefs.nvidia || !prefs.writer)
@@ -35,6 +36,8 @@ try {
             started = 0,
             delegated = false,
             sources = 0,
+            episodes = 0,
+            verified = false,
             asked = false,
             notice = "",
             first = 0,
@@ -53,6 +56,8 @@ try {
               delegated,
               asked,
               sources,
+              episodes,
+              verified,
               wpm,
               notice,
               answer: story ? text.slice(-125) : text.slice(0, 320),
@@ -73,9 +78,13 @@ try {
             if (d.ready && !step) {
               step = 1;
               prompt(
-                story
-                  ? "मुझे चंद्रयान-3 की असली कहानी हिन्दी में सुनाओ।"
-                  : "वेब पर खोजकर बताओ, चंद्रयान-3 किस साल चाँद पर उतरा? एक वाक्य में उत्तर दो।",
+                scripture
+                  ? story
+                    ? "शिव पुराण में ब्रह्मा और विष्णु को अनंत अग्नि स्तंभ के रूप में शिव के प्रकट होने की कथा हिन्दी में सुनाओ।"
+                    : "शिव पुराण की तीन अलग-अलग कथाओं की सूची वेब पर खोजकर हिंदी में बताओ।"
+                  : story
+                    ? "मुझे चंद्रयान-3 की असली कहानी हिन्दी में सुनाओ।"
+                    : "वेब पर खोजकर बताओ, चंद्रयान-3 किस साल चाँद पर उतरा? एक वाक्य में उत्तर दो।",
               );
             }
             if (d.notice && d.state === "Listening" && ownJob) {
@@ -91,7 +100,14 @@ try {
             if (d.delegated === true) delegated = true;
             if (d.delegated === false || d.notice?.includes("writing failed"))
               return done("provider error");
-            if (d.discovery) sources = d.discovery.entries.length;
+            if (d.discovery) {
+              sources = d.discovery.entries.length;
+              episodes = d.discovery.entries.reduce(
+                (n, x) => n + (x.episodes?.length || 0),
+                0,
+              );
+            }
+            if (d.verified !== undefined) verified = d.verified;
             if (d.wpm) wpm = d.wpm;
             if (d.pcm && (d.job || (!story && delegated))) {
               first ||= Math.round(performance.now() - started);
@@ -110,9 +126,13 @@ try {
         });
       } finally {
         // Only clean up the test story returned by this isolated call.
-        if (ownJob && story) {
+        if (ownJob && story && !prior.has(ownJob)) {
           const job = (await api("history")).find((x) => x[0] === ownJob);
-          if (job && /चंद्रयान|Chandrayaan/i.test(job[1]))
+          if (
+            job &&
+            job[5] === 1 &&
+            /चंद्रयान|Chandrayaan|शिव|Shiva|Lingodbhava|Siva/i.test(job[1])
+          )
             await api("delete", ownJob);
         }
         await api("revoke", prefs.device);
@@ -121,9 +141,17 @@ try {
     {
       story: process.argv.includes("--story") || process.argv.includes("--ask"),
       askOnly: process.argv.includes("--ask"),
+      scripture: process.argv.includes("--scripture"),
     },
   );
   console.log(result);
+  if (
+    process.argv.includes("--scripture") &&
+    (process.argv.includes("--story")
+      ? !result.verified
+      : result.episodes !== 3)
+  )
+    process.exitCode = 1;
   if (
     result.reason !== "duration asked" &&
     (result.reason !== "completed" || !result.seconds)

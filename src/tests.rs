@@ -245,3 +245,161 @@ async fn prepare_narration_test() {
     }
     tx.commit().await.unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "Uses the default model for one real voice response with explicit test authorization"]
+async fn live_default_smoke() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use futures_util::{SinkExt, StreamExt};
+    assert_eq!(std::env::var("KATHA_LIVE_CHECK").as_deref(), Ok("yes"));
+    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("Katha")
+        .join("google.dpapi");
+    let key = storage::vault(path.to_string_lossy().into_owned(), None)
+        .await
+        .unwrap();
+    assert!(!key.is_empty());
+    let result = tokio::time::timeout(Duration::from_secs(28), async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(protocol::request(&key).unwrap())
+            .await
+            .map_err(|_| "Connection failed")?;
+        ws.send(protocol::wire(protocol::setup(ONE, "")))
+            .await
+            .map_err(|_| "Setup failed")?;
+        let mut samples = 0;
+        while let Some(Ok(msg)) = ws.next().await {
+            if msg.is_close() {
+                break;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&msg.into_data()) else {
+                continue;
+            };
+            if let Some(code) = v["error"]["code"].as_u64() {
+                return Err(classify(code as u16, ""));
+            }
+            if v.get("setupComplete").is_some() {
+                ws.send(protocol::wire(
+                    json!({"realtimeInput":{"text":"Greet me briefly in Hindi."}}),
+                ))
+                .await
+                .map_err(|_| "Request failed")?;
+            }
+            let sc = &v["serverContent"];
+            if let Some(data) = sc["modelTurn"]["parts"][0]["inlineData"]["data"].as_str() {
+                samples += STANDARD.decode(data).map_err(|_| "Invalid PCM")?.len() / 2
+            }
+            if sc["turnComplete"] == true {
+                break;
+            }
+        }
+        let _ = ws.close(None).await;
+        Ok::<usize, String>(samples)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    println!("Default Live response samples {result}");
+    assert!(result > 2400);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "One opt-in real public research task using the installed writer, no speech"]
+async fn evidence_live() {
+    assert_eq!(std::env::var("KATHA_LIVE_CHECK").as_deref(), Ok("yes"));
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Katha");
+    let installed = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("katha.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    let model: String = sqlx::query_scalar("SELECT writer FROM prefs")
+        .fetch_one(&installed)
+        .await
+        .unwrap();
+    let k = storage::vault(
+        dir.join("nvidia.dpapi").to_string_lossy().into_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!k.is_empty() && !model.is_empty());
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let app = App {
+        db,
+        c: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap(),
+        pair: Default::default(),
+        remote: String::new(),
+        call: Arc::new(tokio::sync::Semaphore::new(1)),
+    };
+    let result = agent::run(
+        &app,
+        &k,
+        &model,
+        "fixture",
+        "मुझे शिव पुराण के अनुसार शिवलिंग की उत्पत्ति की पूरी कहानी बीस मिनट में सुनाओ, एक कथावाचक की तरह।",
+        "story",
+        Some(20),
+    )
+    .await;
+    let actions: Vec<String> = sqlx::query_scalar("SELECT code FROM events ORDER BY rowid")
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+    println!("Actions {actions:?}");
+    let pages = result.unwrap();
+    let mut text = String::new();
+    for page in pages.as_array().unwrap() {
+        println!(
+            "Source {} {}",
+            page["sourceId"],
+            page["title"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(90)
+                .collect::<String>()
+        );
+        text.push_str(&page["evidence"].as_str().unwrap_or("").to_lowercase());
+    }
+    for (name, terms) in [
+        (
+            "dispute",
+            vec![
+                "dispute",
+                "quarrel",
+                "battle",
+                "supremacy",
+                "विवाद",
+                "युद्ध",
+                "श्रेष्ठ",
+            ],
+        ),
+        ("pillar", vec!["pillar", "column", "स्तंभ", "स्तम्भ"]),
+        (
+            "limits",
+            vec!["endless", "bottom", "top", "limit", "अन्त", "अंत", "छोर"],
+        ),
+        (
+            "worship",
+            vec!["worship", "puja", "pūj", "venerat", "पूज", "अर्चन", "उपासना"],
+        ),
+    ] {
+        assert!(terms.iter().any(|s| text.contains(s)), "Missing {name}");
+        println!("Matched topic {name}");
+    }
+}

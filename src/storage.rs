@@ -56,25 +56,100 @@ pub async fn secret(provider: &str, change: Option<String>) -> Result<String, St
     let _guard = SERIAL.lock().await;
     vault(format!("{provider}.dpapi"), change).await
 }
+#[cfg(windows)]
+fn dpapi(mut bytes: Vec<u8>, protect: bool) -> anyhow::Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+    anyhow::ensure!(!bytes.is_empty());
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into()?,
+        pbData: bytes.as_mut_ptr(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    // SAFETY: input owns its bytes throughout this synchronous call. The
+    // current-user scope and absent entropy match the original .NET vault.
+    let success = unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    anyhow::ensure!(success != 0 && !output.pbData.is_null());
+    // SAFETY: DPAPI returned cbData bytes allocated with LocalAlloc. Copy
+    // before freeing and clear the native plaintext before releasing it.
+    let result = unsafe {
+        let buf = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let copy = buf.to_vec();
+        if !protect {
+            for b in buf {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        LocalFree(output.pbData.cast());
+        copy
+    };
+    anyhow::ensure!(!result.is_empty());
+    Ok(result)
+}
+
+#[cfg(windows)]
 pub async fn vault(path: String, change: Option<String>) -> Result<String, String> {
-    tokio::task::spawn_blocking(move||->anyhow::Result<String>{
-use std::{fs,io::Write,process::{Command,Stdio}};
-if matches!(change.as_deref(),Some("")){
-if std::path::Path::new(&path).exists(){fs::remove_file(path)?}return Ok(String::new())}
-if !cfg!(windows){anyhow::bail!("Use the development session vault")}
-let write=change.is_some();
-let input=match change{Some(x)=>x.into_bytes(),None=>{if !std::path::Path::new(&path).exists(){return Ok(String::new())}fs::read(&path)?}};
-let action=if write{"Protect"}else{"Unprotect"};
-let script=format!("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $b=[IO.MemoryStream]::new(); [Console]::OpenStandardInput().CopyTo($b); $r=[Security.Cryptography.ProtectedData]::{action}($b.ToArray(),$null,'CurrentUser'); [Console]::OpenStandardOutput().Write($r,0,$r.Length)");
-let mut child=Command::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).stdin(Stdio::piped()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn()?;
-child.stdin.take().unwrap().write_all(&input)?;
-let out=child.wait_with_output()?;
-anyhow::ensure!(out.status.success()&&!out.stdout.is_empty());
-if write{fs::write(format!("{path}.tmp"),out.stdout)?;fs::rename(format!("{path}.tmp"),path)?;Ok(String::new())}else{Ok(String::from_utf8(out.stdout)?)}
-}).await.ok().and_then(Result::ok).ok_or("Key vault unavailable".into())
+    tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        use std::{fs, path::Path};
+        match change {
+            Some(key) if key.is_empty() => {
+                if Path::new(&path).exists() {
+                    fs::remove_file(path)?;
+                }
+            }
+            Some(key) => {
+                let tmp = format!("{path}.tmp");
+                fs::write(&tmp, dpapi(key.into_bytes(), true)?)?;
+                fs::rename(tmp, path)?;
+            }
+            None if Path::new(&path).exists() => {
+                return Ok(String::from_utf8(dpapi(fs::read(path)?, false)?)?);
+            }
+            None => {}
+        }
+        Ok(String::new())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or("Key vault unavailable".into())
+}
+#[cfg(not(windows))]
+pub async fn vault(_: String, _: Option<String>) -> Result<String, String> {
+    Err("Use the development session vault".into())
 }
 pub async fn claim(db: &SqlitePool, owner: &str) -> sqlx::Result<Option<sqlx::sqlite::SqliteRow>> {
-    sqlx::query("UPDATE jobs SET status='writing',owner=?,lease=unixepoch()+120 WHERE id=(SELECT id FROM jobs WHERE status='queued' OR (status='writing' AND lease<unixepoch()) ORDER BY created DESC LIMIT 1) RETURNING *").bind(owner).fetch_optional(db).await
+    sqlx::query("UPDATE jobs SET status='writing',owner=?,lease=unixepoch()+120 WHERE id=(SELECT id FROM jobs WHERE status='queued' OR (status='writing' AND lease<unixepoch()) ORDER BY created DESC,rowid DESC LIMIT 1) RETURNING *").bind(owner).fetch_optional(db).await
 }
 pub async fn cursor(db: &SqlitePool, id: &str, n: i64, s: i64) -> sqlx::Result<()> {
     sqlx::query("UPDATE jobs SET section=?,offset=? WHERE id=? AND status!='cancelled' AND EXISTS(SELECT 1 FROM parts WHERE job=? AND n=?)").bind(n).bind(s.clamp(0,86400000)).bind(id).bind(id).bind(n).execute(db).await?;

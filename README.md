@@ -60,7 +60,7 @@ The AudioWorklet resamples capture into 20 ms 16 kHz PCM frames, mixes one queue
 
 ### Speaking over playback
 
-Keep one Katha tab on the active audio device. The microphone stays active during narration until mute or hang-up. The browser requests echo cancellation and noise suppression with automatic gain control off, then subtracts estimated speaker leakage locally. The worklet ducks the speaker after two 20 ms speech frames and clears playback after seven sustained frames. Live stories use a 1.65 second startup buffer. The worklet can add 45 ms to existing quiet pauses to rebuild its lead. After a sustained interruption new replies wait for about 800 ms of quiet while capture continues. A room with strong reflections or a Bluetooth path with more than 400 ms delay may still produce echo. When switching devices, check the browser microphone selection. If the browser reports echo cancellation is unavailable, headphones will help.
+Keep one Katha tab on the active audio device. The microphone stays active during narration until mute or hang-up. The browser requests echo cancellation and noise suppression with automatic gain control off, then subtracts estimated speaker leakage locally. The worklet ducks the speaker after two 20 ms speech frames and clears playback after seven sustained frames. Live stories use up to a 1.15 second startup buffer. The worklet can add 45 ms to existing quiet pauses to rebuild its lead. After a sustained interruption new replies wait for about 800 ms of quiet while capture continues. A room with strong reflections or a Bluetooth path with more than 400 ms delay may still produce echo. When switching devices, check the browser microphone selection. If the browser reports echo cancellation is unavailable, headphones will help.
 
 
 ### Find stories before choosing one
@@ -76,7 +76,26 @@ Set both provider keys and select an NVIDIA model in Settings. Use Test inferenc
 
 For a story with no length, Katha should ask how many minutes. Reply naturally, for example “बीस मिनट में, थोड़ा धीरे।” A duration already in the request should be used immediately. The server requires 1–120 minutes within your configured maximum. Real stories, history and mythology use NVIDIA query planning, Rust retrieval and NVIDIA drafting and verification. Original fiction skips web research. The target WPM shown in calls is an estimate based on language, style, pace and duration. The writer budgets words using measured section audio and accounts for already drafted passages that have no measured audio yet. The voice model controls its actual rate. A generated story can finish early or late.
 
-NVIDIA plans public search terms and receives excerpts for synthesis. Avoid dictating secrets. Katha sends public queries to DuckDuckGo HTML and, when results are sparse, Bing RSS, excludes Wikipedia and selects up to four distinct registrable domains. It attempts to read public HTTPS pages without cookies or redirects. When page text is unavailable it retains the search excerpt. News requests ask for a past-week filter, which upstream services may ignore. Check publication dates and follow source links for context. If fewer than two domains return usable excerpts, search reports a limitation. Search results can change, be blocked or be incomplete. No extra search key is required.
+### Agent-directed research
+
+The selected NVIDIA model chooses each action for web questions, news, scripture lists and factual stories. Gemini handles the conversation. Original fiction, playback controls and questions about events already heard skip web research.
+
+1. The first decision uses the request to form a public query. Avoid dictating secrets. Later decisions use that query as the goal, the task type, requested duration or count, and public observations. The original request is kept out of those decisions.
+2. The model chooses semantic discovery through [Exa MCP](https://exa.ai/mcp) or broad discovery through Google HTML, Bing RSS and DuckDuckGo HTML, with Yahoo Japan for sparse results. Set `$env:KATHA_EXA='0'` before launch to route every search to broad discovery. No additional search key is required. Wikipedia is excluded.
+3. The agent sees candidate IDs, publishers, titles and excerpts. It can open up to four IDs together. Rust retrieves the selected public pages and returns ranked passages and same-publisher links with fresh IDs. The agent can follow links across successive steps, change terms or switch search tools. It cannot supply arbitrary URLs, execute shell commands or use a logged-in browser.
+4. The model selects up to five successfully read sources for writing. Search snippets and unreadable pages cannot be selected. A missing or invalid selection stops the task with an explanation. Readability does not guarantee factual accuracy. Check the returned source links and dates.
+
+By default each request permits ten model decisions including the final source selection, three searches, nine page opens and 75 seconds of research. A page has 14 seconds. Writing and speech take additional time. A factual story also undergoes a separate coverage review at source selection. Each decision uses NVIDIA inference and a truncated response can require a retry. Use Stop task for a pending lookup or Cancel Story for a writing job. Diagnostics records action types without queries, page text or URLs.
+
+### Reading JavaScript and PDF sources
+
+When HTML contains scripts but little readable text, Katha can start one hidden browser per research request. It uses an installed Edge or Chrome browser with a fresh temporary profile. A Chromium debugging endpoint on a random loopback port exists only for this task. Never expose that endpoint. The reader permits bounded same-origin script, style and data requests through Rust, scrolls once, and reads the accessibility tree. It does not use your personal browser, submit forms or solve challenges. Cross-site content, sign-ins, image-only pages and some dynamic sites may be unavailable. The browser has an 11-second limit. Set `$env:KATHA_BROWSER='0'` before launch to disable it. Restart Katha after changing either setting.
+
+PDF sources with a text layer and an application/pdf response can be read up to 12 MB. A child of the same executable reads from a pipe, with a seven-second timeout and a Windows process memory limit of 384 MiB. Excerpts include PDF page numbers, which may differ from printed page numbers. Output is limited to the first 300 pages and 2 MB of extracted data. No OCR, password unlocking or document downloads are offered. A blocked or unreadable document cannot be selected as evidence.
+
+### Optional Google API
+
+No additional key is required for public search. Existing Google Custom Search JSON API customers with an authorized Google key already in Katha may optionally set `$env:KATHA_GOOGLE_CX='your-search-engine-id'` before starting the service. Only use this if your project already has access and you accept its quota usage. This adds one API request per broad search using the Google key from the vault. It does not activate billing. Google has [closed this API to new customers](https://developers.google.com/custom-search/v1/overview) and lists January 1, 2027 as the transition deadline. Leave the variable unset otherwise.
 
 
 
@@ -90,8 +109,7 @@ $env:KATHA_LIVE_CHECK='yes'
 try { node tests/live20.mjs } finally { Remove-Item Env:KATHA_LIVE_CHECK }
 ```
 
-Headless Chromium uses a silent virtual input and muted device output. It types the Hindi Shiva Purana request through the keyboard sheet. It asks a question after five minutes of rendered narration, or at five minutes of wall time if writing failed or stalled. It sends a resume request only when playback and an answer occurred. The test ends at 20 minutes of connected test time, even if the story is incomplete. It removes the identified sample and revokes its own browser session. Console figures distinguish received story PCM, worklet playback, conversational audio, and the latency-adjusted section cursor. They cannot verify what a person heard, acoustic echo rejection, spoken interruptions or answer accuracy. A nonzero exit indicates an error or missed story checks. Because preparation and side conversations count toward the time limit, allow a separate longer run to evaluate the full ending.
-
+Headless Chromium uses silent virtual input and muted output. The test types the Hindi request, waits for five minutes of rendered story audio, asks a Hindi question, then requests resume in Hinglish after a reply. The run stops on completion, writer failure, a prolonged stall, disconnection or a maximum of 1,550 seconds. It attempts to remove only the identified sample and revoke its own browser session. Reports distinguish received PCM, rendered samples and the latency-adjusted cursor. A transcript keyword check cannot prove that an answer is accurate. No acoustic response is measured. Use `node tests/live20.mjs --fiction` for the one-minute original bedtime case. The test fails when timing or verification checks miss the requested targets.
 
 ### Interrupted narration and retry
 
@@ -112,3 +130,27 @@ try { node tests/live15.mjs } finally { Remove-Item Env:KATHA_LIVE_CHECK }
 ```
 
 The normal mode starts a new story from a spoken request. The harness measures rendered PCM, checks question timing, compares interruption and resume positions, tracks transcript checks, and fails if a recovery prompt was necessary. The prepared-script variant in TEST_REPORT.md isolates audio delivery.
+
+## Story workflow and private text
+
+During an unmuted call the worklet keeps sampling speech while it renders the selected Gemini voice. The browser reports a latency-adjusted section and sample position. Katha stores output transcript alignment markers and per-section progress, so an interrupted question can include part of the current section. The mapping is approximate. Sections without playback observations are excluded. Script verification compares the provider transcript with the intended text and tolerates isolated transcription variations.
+
+Gemini passes source, kind, language, style, audience, pace and constraints when known. A story job keeps these preferences and the writer selected at acceptance. Original fiction bypasses web retrieval. For a factual series NVIDIA plans the full arc, then writes individual scenes. Its editor chooses supporting passage IDs and Rust resolves them against the retrieved pages. The Sources sheet shows the edition label, excerpt and validated locator where available. One-minute stories use an indexed source list. An ID check proves the source exists, not that every interpretation is correct.
+
+To provide your own material, open Keyboard during a call, expand Use my own text and paste text or choose a UTF-8 .txt or .md file. Enter the instruction and duration in Message. The limit is 48,000 UTF-8 bytes. Retellings use the selected writer and skip web search. For a reading, select both the word-for-word option and the best-effort consent box. Rust preserves the words without sending them through the rewriting step. Allow sufficient time, at most 220 words per requested minute. The selected Live model can still omit or change words. Exact timing and verbatim speech cannot be guaranteed. Delete the history item to remove its reference, scripts, notes and cached audio from the application database.
+
+### Research settings
+
+Optional PowerShell environment variables take effect at startup. Limits apply per task. Values outside the range are clamped.
+
+| Variable | Default | Range |
+| --- | --- | --- |
+| KATHA_AGENT_STEPS | 10 | 3–12 |
+| KATHA_SEARCHES | 3 | 1–6 |
+| KATHA_PAGES | 9 | 1–16 |
+| KATHA_RESEARCH_SECONDS | 75 | 5–85 |
+| KATHA_FETCH_SECONDS | 14 | 2–20 |
+| KATHA_FETCH_CONCURRENCY | 4 | 1–4 |
+| KATHA_SEARCH_RETRIES | 1 | 0–2 |
+
+An empty search can be retried within the same deadline. Search tools can contact multiple public services. Provider time, writing and audio generation add latency. Do not dictate confidential terms for public searches.

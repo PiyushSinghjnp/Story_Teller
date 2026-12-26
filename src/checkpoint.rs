@@ -1,5 +1,55 @@
 use super::*;
 
+// Only aligned assistant output with a device playback observation is eligible.
+// A seek into a later chapter does not imply that earlier chapters played.
+pub(super) async fn heard(db: &SqlitePool, id: &str, section: i64) -> anyhow::Result<Value> {
+    let rows=sqlx::query("SELECT n,script,evidence,heard,samples,verified,alignment,ratio FROM parts JOIN jobs ON jobs.id=parts.job WHERE job=? AND n<=? AND heard>0 ORDER BY n DESC LIMIT 5").bind(id).bind(section).fetch_all(db).await?;
+    let mut context = Vec::new();
+    for row in rows.into_iter().rev() {
+        let n: i64 = row.get("n");
+        let samples: i64 = row.get("samples");
+        let at = (row.get::<i64, _>("heard") as f64 / row.get::<f64, _>("ratio").max(0.1)) as usize;
+        let script: &str = row.get("script");
+        let complete = row.get::<bool, _>("verified")
+            && samples > 0
+            && at + 2400 >= samples as usize
+            && n < section;
+        let marks: Vec<(usize, usize)> = row
+            .get::<Option<&str>, _>("alignment")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let count = if complete {
+            usize::MAX
+        } else {
+            marks
+                .iter()
+                .rev()
+                .find(|(sample, _)| *sample + 2400 <= at)
+                .map_or(0, |x| x.1)
+        };
+        if count == 0 {
+            continue;
+        }
+        let spoken = script
+            .split_whitespace()
+            .take(count)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut claims = vec![];
+        if complete
+            && let Some(notes) = row
+                .get::<Option<&str>, _>("evidence")
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            for claim in notes["claims"].as_array().into_iter().flatten().take(12) {
+                claims.push(json!({"claim":claim["claim"],"locator":claim["locator"],"sourceId":claim["sourceId"]}));
+            }
+        }
+        context.push(json!({"section":n+1,"spoken":spoken,"references":claims}));
+    }
+    Ok(Value::Array(context))
+}
+
 // Only assistant output is stored. Never use the input transcript for alignment.
 impl Story {
     pub(super) async fn checkpoint(&self, db: &SqlitePool) -> anyhow::Result<()> {
@@ -9,8 +59,8 @@ impl Story {
         if timing::remaining(&self.script, &self.words).is_none() {
             return Ok(());
         }
-        sqlx::query("UPDATE parts SET prefix_pcm=?, prefix_words=?, prefix_voice=? WHERE job=? AND n=? AND EXISTS (SELECT 1 FROM jobs WHERE id=job AND status!='cancelled')")
-            .bind(&self.pcm).bind(&self.words).bind(&self.model).bind(&self.id).bind(self.n).execute(db).await?;
+        sqlx::query("UPDATE parts SET prefix_pcm=?, prefix_words=?, prefix_voice=?,alignment=? WHERE job=? AND n=? AND EXISTS (SELECT 1 FROM jobs WHERE id=job AND status!='cancelled')")
+            .bind(&self.pcm).bind(&self.words).bind(&self.model).bind(serde_json::to_string(&self.marks)?).bind(&self.id).bind(self.n).execute(db).await?;
         Ok(())
     }
 
@@ -23,7 +73,7 @@ impl Story {
         if self.precise || offset <= 0 {
             return Ok(false);
         }
-        let row=sqlx::query("SELECT script,prefix_pcm,prefix_words FROM parts WHERE job=? AND n=? AND prefix_voice=? AND prefix_pcm IS NOT NULL")
+        let row=sqlx::query("SELECT script,prefix_pcm,prefix_words,alignment FROM parts WHERE job=? AND n=? AND prefix_voice=? AND prefix_pcm IS NOT NULL")
             .bind(&self.id).bind(self.n).bind(&self.model).fetch_optional(db).await?;
         let Some(row) = row else { return Ok(false) };
         let pcm: Vec<u8> = row.get("prefix_pcm");
@@ -46,6 +96,10 @@ impl Story {
                 json!({"pcm":B64.encode(chunk),"seq":self.seq,"gen":self.generation,"job":self.id,"section":self.n,"cached":true}),
             )?;
         }
+        self.marks = row
+            .get::<Option<&str>, _>("alignment")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         self.words = words;
         self.words.push(' ');
         self.pcm = pcm;

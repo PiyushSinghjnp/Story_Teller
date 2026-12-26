@@ -1,3 +1,4 @@
+mod agent;
 mod delegate;
 mod jobs;
 mod live;
@@ -7,6 +8,7 @@ mod research;
 mod routes;
 mod storage;
 mod timing;
+mod workflow;
 use axum::{
     Json, Router,
     extract::State,
@@ -43,6 +45,12 @@ None=>StatusCode::NOT_FOUND.into_response()}
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--read-pdf")
+    {
+        return research::pdf::worker();
+    }
     let home = std::env::var_os("KATHA_DATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

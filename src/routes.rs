@@ -45,7 +45,7 @@ pub async fn socket(
         return StatusCode::FORBIDDEN.into_response();
     }
     ws.protocols(["katha-v1"])
-        .max_message_size(16384)
+        .max_message_size(65536)
         .on_upgrade(move |s| live::run(a, t, s))
 }
 pub async fn api(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Response {

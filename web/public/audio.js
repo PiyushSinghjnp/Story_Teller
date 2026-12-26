@@ -31,9 +31,15 @@ class Duplex extends AudioWorkletProcessor {
         this.tail = 0;
         this.near = 0;
         this.floor = 0.002;
+        this.echoCandidate = undefined;
       }
       if (d.mute !== undefined) {
         this.muted = d.mute;
+        this.ref.fill(0);
+        this.low.fill(0);
+        this.tail = 0;
+        this.echo = false;
+        this.echoCandidate = undefined;
         this.floorFrames = 0;
         this.reset();
       }
@@ -42,7 +48,11 @@ class Duplex extends AudioWorkletProcessor {
         if (!this.q.length && d.stream)
           this.wait = Math.ceil(
             sampleRate *
-              (d.liveStory && !this.key ? 1.65 : this.gap > 0 ? 0.075 : 0.05),
+              (d.liveStory && !this.job && !d.base && !this.gap
+                ? 1.15
+                : this.gap > 0
+                  ? 0.075
+                  : 0.05),
           );
         this.gap = 0;
         if (this.size + d.samples.length > 24000 * 125) {
@@ -75,6 +85,7 @@ class Duplex extends AudioWorkletProcessor {
     this.quietFrames = 0;
     this.active = false;
     this.key = "";
+    this.job = "";
     this.near = 0;
   }
   // Match 4-sample box-filtered waveforms first, then refine at 16 kHz.
@@ -95,7 +106,7 @@ class Duplex extends AudioWorkletProcessor {
     }
     let best = 0,
       delay = 0;
-    for (let lag = 0; lag <= 6400; lag += 4) {
+    for (let lag = 0; lag <= 7520; lag += 4) {
       let dot = 0,
         power = 0;
       for (let j = 0; j < 80; j += 2) {
@@ -129,6 +140,17 @@ class Duplex extends AudioWorkletProcessor {
       }
     }
     if (peak < this.energy * 0.29) return false;
+    // Across hundreds of candidate delays two unrelated vowels can align
+    // briefly. For ambiguous matches require a stable delay on the next frame.
+    const previous = this.echoCandidate;
+    this.echoCandidate = { delay: aligned, at: this.ri };
+    if (
+      peak < this.energy * 0.53 &&
+      (!previous ||
+        this.ri - previous.at > 640 ||
+        Math.abs(previous.delay - aligned) > 24)
+    )
+      return false;
     // Subtract the matched speaker component only. Keep simultaneous speech.
     for (let i = 0; i < 320; i++)
       this.clean[i] -= gain * ref[(start - aligned + i) & 8191];
@@ -180,7 +202,8 @@ class Duplex extends AudioWorkletProcessor {
     for (let i = 0; i < 320; i++) residual += this.clean[i] ** 2;
     const rms = Math.sqrt(residual / 320);
     // Only gate very small correlated tails. Preserve the residual on double talk.
-    const quiet = echo && (rms < 0.0025 || residual < power * 0.008);
+    const quiet =
+      echo && (rms < 0.0025 || (rms < 0.004 && residual < power * 0.008));
     if (echo)
       for (let i = 0; i < 320; i++)
         this.input[i] = quiet
@@ -208,7 +231,8 @@ class Duplex extends AudioWorkletProcessor {
     ) {
       const gen = this.gen;
       this.report();
-      this.rejected = gen;
+      // A second passage can already be queued when speech starts.
+      this.rejected = Math.max(gen, this.q.at(-1)?.gen ?? gen);
       this.floorFrames = 40;
       this.clear();
       this.port.postMessage({ cut: true, gen });
@@ -305,7 +329,7 @@ class Duplex extends AudioWorkletProcessor {
               this.ref[(k - 1) & 8191] +
               this.ref[(k - 2) & 8191] +
               this.ref[(k - 3) & 8191];
-            if (Math.abs(this.ref[k]) > 0.001) this.tail = 23;
+            if (Math.abs(this.ref[k]) > 0.001) this.tail = 25;
             this.input[this.i++] = Math.max(
               -32768,
               Math.min(32767, Math.round((this.sum / sampleRate) * 32768)),

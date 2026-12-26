@@ -24,6 +24,7 @@ export class Call {
   ready = false;
   drainTimer = 0;
   generating = false;
+  renderingStory = false;
   first = true;
   tries = 0;
   min = -1;
@@ -68,6 +69,7 @@ export class Call {
           this.save();
           if (d.gen < this.min) return;
           this.min = d.gen + 1;
+          this.renderingStory = false;
           clearTimeout(this.drainTimer);
           this.send({
             cut: true,
@@ -89,6 +91,7 @@ export class Call {
             this.first = false;
             this.send({ event: "first played" });
           }
+          this.renderingStory = !!d.job;
           if (d.job) {
             this.cursor = { job: d.job, section: d.section, played };
             if (performance.now() - this.last > 400) {
@@ -107,6 +110,7 @@ export class Call {
           this.drainTimer = window.setTimeout(() => {
             if (this.ended) return;
             this.save();
+            this.renderingStory = false;
             if (this.generating) this.send({ event: "underrun" });
             this.update({ state: this.muted ? "Muted" : "Listening" });
             if (this.test && !this.generating) this.stop("Voice sample ended");
@@ -271,6 +275,10 @@ export class Call {
     };
     ws.onclose = () => {
       this.ready = false;
+      if (this.renderingStory && this.cursor && !this.ended) {
+        this.resume = this.cursor.job;
+        this.mark = false;
+      }
       this.flush();
       if (this.ended) return;
       if (this.tries++ < 3 && !this.test) {
@@ -298,6 +306,7 @@ export class Call {
     this.save();
     this.node?.port.postMessage({ flush: true });
     this.generating = false;
+    this.renderingStory = false;
     signal.level = 0;
   }
   stop(notice = "") {

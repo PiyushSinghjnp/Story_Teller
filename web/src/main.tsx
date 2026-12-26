@@ -31,7 +31,16 @@ const clock = (s: number) =>
 function ResearchSources({
   data,
 }: {
-  data: { source: string; entries: { title: string; url: string }[] };
+  data: {
+    source: string;
+    entries: {
+      title: string;
+      url: string;
+      episodes?: string[];
+      engine?: string;
+      edition?: string;
+    }[];
+  };
 }) {
   const [term, setTerm] = useState("");
   const rows = data.entries.filter((x) =>
@@ -59,6 +68,12 @@ function ResearchSources({
           <a href={x.url} target="_blank" rel="noreferrer">
             {x.title}
           </a>
+          {x.episodes?.map((name) => (
+            <p key={name}>{name}</p>
+          ))}
+          {x.edition && (
+            <p>{[x.engine, x.edition].filter(Boolean).join(" · ")}</p>
+          )}
         </article>
       ))}
     </>
@@ -649,11 +664,15 @@ function App() {
                 <details key={n}>
                   <summary>Section {n + 1}</summary>
                   {sources.map((s: any) => (
-                    <article key={s.url}>
-                      <a href={s.url} target="_blank" rel="noreferrer">
-                        {s.title}
-                      </a>
-                      <p>{s.edition}</p>
+                    <article key={s.sourceId ?? s.url ?? s.title}>
+                      {s.url ? (
+                        <a href={s.url} target="_blank" rel="noreferrer">
+                          {s.title}
+                        </a>
+                      ) : (
+                        <strong>{s.title}</strong>
+                      )}
+                      <p>{[s.engine, s.edition].filter(Boolean).join(" · ")}</p>
                       {s.evidence}
                     </article>
                   ))}
@@ -663,6 +682,12 @@ function App() {
                         {String(c?.kind)} · {String(c?.claim)} ·{" "}
                         {sources[c?.sourceIndex]?.title || "No linked source"}{" "}
                         {String(c?.locator || "")}
+                        {typeof c?.passage === "string" && (
+                          <small>
+                            {" · "}
+                            {c.passage}
+                          </small>
+                        )}
                       </p>
                     ))}
                 </details>
@@ -694,9 +719,37 @@ function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              call.current?.send({
-                text: new FormData(e.currentTarget).get("text"),
-              });
+              const form = new FormData(e.currentTarget);
+              const document = String(form.get("document") || "").trim();
+              const verbatim = form.has("reading");
+              const consent = form.has("consent");
+              if (verbatim && (!document || !consent)) {
+                F("Attach your text and confirm best-effort reading first.");
+                return;
+              }
+              const message = {
+                text:
+                  String(form.get("text") || "") +
+                  (document
+                    ? verbatim
+                      ? " [Read my attached document verbatim. I accept a best-effort reading.]"
+                      : " [Retell my attached document using only its text.]"
+                    : ""),
+                ...(document ? { document, verbatim, consent } : {}),
+              };
+              if (
+                new TextEncoder().encode(document).length > 48000 ||
+                new TextEncoder().encode(JSON.stringify(message)).length > 65000
+              ) {
+                F("Please shorten this attachment to fit the call.");
+                return;
+              }
+              if (!call.current?.ready) {
+                F("Wait for the call to connect.");
+                return;
+              }
+              call.current.flush();
+              call.current.send(message);
               S("");
             }}
           >
@@ -707,6 +760,49 @@ function App() {
               autoFocus
               placeholder="Type to Katha"
             />
+            <details className="attachment">
+              <summary>Use my own text</summary>
+              <p>
+                Paste or open a text file for your next story. Up to 48 KB. This
+                stays in private story history and uses the selected AI
+                providers. No web search.
+              </p>
+              <input
+                type="file"
+                aria-label="Open text file"
+                accept=".txt,.md,text/plain,text/markdown"
+                onChange={async (e) => {
+                  const file = e.currentTarget.files?.[0],
+                    box = e.currentTarget.form?.elements.namedItem("document");
+                  if (!file || !(box instanceof HTMLTextAreaElement)) return;
+                  box.value = "";
+                  if (file.size > 48000) {
+                    F("Choose a file under 48 KB.");
+                    return;
+                  }
+                  try {
+                    box.value = await file.text();
+                    F("");
+                  } catch {
+                    F("Could not read the file.");
+                  }
+                }}
+              />
+              <textarea
+                rows={5}
+                name="document"
+                aria-label="Story text"
+                placeholder="Paste your story here"
+              />
+              <label>
+                <input type="checkbox" name="reading" /> Read my text word for
+                word
+              </label>
+              <label>
+                <input type="checkbox" name="consent" /> I accept a best-effort
+                reading. Words and timing may differ.
+              </label>
+            </details>
             <button>Send</button>
           </form>
         )}

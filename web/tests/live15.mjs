@@ -3,6 +3,9 @@ import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 assert.equal(process.env.KATHA_LIVE_CHECK, "yes");
 const prepared = process.argv.includes("--prepared");
+const startupOnly = process.argv.includes("--startup");
+const minutes = startupOnly || process.argv.includes("--short") ? 4 : 15;
+assert(!prepared || minutes === 15);
 const clips = JSON.parse(
   execFileSync(
     "pwsh.exe",
@@ -15,7 +18,7 @@ Add-Type -AssemblyName System.Speech
 $s=[System.Speech.Synthesis.SpeechSynthesizer]::new()
 $s.SelectVoice('Microsoft David Desktop')
 $voices=foreach($q in @(
-'${prepared ? "Resume my saved Hindi story now. Narrate slowly from the script." : "Tell a fifteen minute original Hindi story about Meera finding a hidden lake."}',
+'${prepared ? "Resume my saved Hindi story now. Narrate slowly from the script." : "Tell a " + (minutes === 4 ? "four" : "fifteen") + " minute original Hindi story about Meera finding a hidden lake."}',
 'Wait, I have a question. Who is Meera and what is she looking for? Answer briefly in Hindi without spoilers.',
 'Okay, now resume the same story in Hindi from where we stopped.',
 'Please continue the same story from the next unfinished part in Hindi.')){
@@ -51,7 +54,7 @@ const api = (op, id) =>
 let device, job, started;
 const button = (name) => page.getByRole("button", { name, exact: true });
 try {
-  await page.addInitScript(() => {
+  await page.addInitScript((minutes) => {
     const m = (window.metrics = {
       ready: 0,
       closed: 0,
@@ -89,6 +92,13 @@ try {
         src.buffer = buf;
         src.connect(dest);
         const offset = Math.max(0, start / buf.sampleRate - 0.025);
+        if (index === 0) {
+          let end = samples.length - 1;
+          while (end > start && Math.abs(samples[end]) <= 0.006) end--;
+          m.requestOnset = now() + 25;
+          m.requestEnd =
+            now() + Math.round(1000 * (end / buf.sampleRate - offset));
+        }
         if (index === 1) {
           m.q = now() + 25;
           m.questionEnds = now() + Math.round((buf.duration - offset) * 1000);
@@ -120,6 +130,8 @@ try {
           if (d.notice || d.error)
             log(String(d.error || d.notice).slice(0, 110));
           if (d.job) m.job = d.job;
+          if (d.job && d.flush && d.state === "Preparing") m.accepted ??= now();
+          if (d.startSection === 0) m.scriptReady ??= now();
           if (
             d.caption &&
             m.q &&
@@ -132,13 +144,16 @@ try {
           if (d.verified !== undefined) {
             m.verified[d.section] = d.verified;
             log("verified", d.section, d.verified);
-            if (d.section === 14) m.endSamples = d.samples;
+            if (d.section === minutes - 1) m.endSamples = d.samples;
           }
           if (d.delegated !== undefined) log("delegation", d.delegated);
           if (d.pcm) {
             if (d.job) {
               m.lastPacket = now();
-              if (!m.pcm) log("first story PCM");
+              if (!m.pcm) {
+                m.firstPcm = now();
+                log("first story PCM");
+              }
               m.pcm += atob(d.pcm).length / 48000;
             } else if (!m.ack) {
               m.ack = now();
@@ -209,6 +224,17 @@ try {
               m.rCursor = [d.section, Math.round(d.played - delta * 24000)];
               log("resumed", m.rCursor);
             }
+            if (!m.story) {
+              m.startup = {
+                fromOnset: now() - m.requestOnset,
+                fromSpeechEnd: now() - m.requestEnd,
+                acceptAfterSpeech: m.accepted - m.requestEnd,
+                writing: m.scriptReady - m.accepted,
+                voice: m.firstPcm - m.scriptReady,
+                buffer: now() - m.firstPcm,
+              };
+              log("first render report ms", m.startup);
+            }
             m.story += delta;
             m.last = now();
             m.current = d.section;
@@ -224,7 +250,7 @@ try {
         this.port.start();
       }
     };
-  });
+  }, minutes);
   await page.goto("http://localhost:9147");
   await page.waitForFunction(
     () =>
@@ -233,7 +259,7 @@ try {
   const p = await api("state");
   device = p.device;
   console.log(p.voice, p.writer, p.limit, p.precise);
-  assert(p.google && p.nvidia && p.limit >= 15 && !p.precise);
+  assert(p.google && p.nvidia && p.limit >= minutes && !p.precise);
   const before = new Set((await api("history")).map((x) => x[0]));
   if (prepared) {
     const [latest] = await api("history");
@@ -283,19 +309,22 @@ try {
         }),
       );
       lastReport = elapsed();
-      if (row && row[5] !== 15) throw Error("Incorrect duration");
+      if (row && row[5] !== minutes) throw Error("Incorrect duration");
     }
     if (!(await button("End call").isVisible()))
       throw Error("Call ended early");
     if (!job && elapsed() > 65) throw Error("No job");
+    if (startupOnly && m.current === 1 && m.offset >= 24000) break;
+    if (startupOnly && elapsed() > 90) throw Error("Opening timed out");
     const gap = m.now - (m.lastAudio || 0);
-    if (row?.[2] === "failed" && (!row[8] || gap > 12000))
+    if (row?.[2] === "failed" && (!row[8] || (gap > 12000 && !m.q)))
       throw Error("Writer stopped");
     if (
       !m.q &&
       m.story > 0 &&
       m.now - m.last < 140 &&
-      (m.story >= 450 || (m.current === 7 && m.offset > 12 * 24000))
+      (m.story >= minutes * 30 ||
+        (m.current === Math.floor((minutes - 1) / 2) && m.offset > 12 * 24000))
     ) {
       await say(1);
       lastAttempt = elapsed();
@@ -309,7 +338,7 @@ try {
       lastAttempt = elapsed();
     } else if (
       m.endSamples &&
-      m.current === 14 &&
+      m.current === minutes - 1 &&
       m.offset >= m.endSamples - 1200 &&
       gap > 1500
     ) {
@@ -334,7 +363,18 @@ try {
     return stats;
   });
   console.log("end", elapsed(), JSON.stringify({ ...summary, recoveries }));
-  if (
+  if (startupOnly) {
+    assert(summary.startup?.fromOnset > 0 && summary.startup.fromSpeechEnd > 0);
+    assert(summary.verified[0] && summary.current === 1);
+    assert(
+      summary.startup.fromOnset < 15000,
+      "Startup exceeded 15 s from onset",
+    );
+    assert(
+      summary.maxGapMs <= 150 && !summary.underrun,
+      "Startup buffering gap",
+    );
+  } else if (
     !summary.resumed ||
     summary.cuts !== 1 ||
     !summary.firstAnswer ||
@@ -344,12 +384,12 @@ try {
     summary.qCursor?.[0] !== summary.rCursor?.[0] ||
     Math.abs(summary.qCursor?.[1] - summary.rCursor?.[1]) > 12000 ||
     summary.offset < summary.endSamples - 1200 ||
-    Object.keys(summary.verified).length !== 15 ||
+    Object.keys(summary.verified).length !== minutes ||
     !summary.answer ||
-    summary.sections.length !== 15 ||
+    summary.sections.length !== minutes ||
     !summary.endSamples ||
-    summary.story < 810 ||
-    summary.story > 990 ||
+    summary.story < minutes * 54 ||
+    summary.story > minutes * 66 ||
     Object.values(summary.verified).some((v) => !v) ||
     recoveries
   )
@@ -361,7 +401,7 @@ try {
   await page.waitForTimeout(750);
   if (job && !prepared) {
     const row = (await api("history")).find((x) => x[0] === job);
-    if (row && row[5] === 15 && /मीरा|meera|mira|lake|झील/i.test(row[1]))
+    if (row && row[5] === minutes && /मीरा|meera|mira|lake|झील/i.test(row[1]))
       await api("delete", job);
   }
   if (device) await api("revoke", device);

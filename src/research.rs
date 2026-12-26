@@ -2,6 +2,12 @@ use crate::*;
 use futures_util::StreamExt;
 use reqwest::Url;
 use scraper::{Html, Selector};
+#[path = "discovery.rs"]
+mod discovery;
+#[path = "pdf.rs"]
+pub mod pdf;
+#[path = "reader.rs"]
+mod reader;
 
 fn publisher(url: &Url) -> Option<&str> {
     let host = url.domain()?;
@@ -22,14 +28,22 @@ fn publisher(url: &Url) -> Option<&str> {
                     | "local"
                     | "onion"
                     | "bing"
+                    | "yahoo"
+                    | "google"
+                    | "googleusercontent"
             )
         }))
     .then_some(domain)
 }
 async fn fetch(url: Url) -> Option<String> {
+    let (_, bytes) = download(url, false).await?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+async fn download(url: Url, asset: bool) -> Option<(String, Vec<u8>)> {
     let host = url.domain()?;
-    let addr = tokio::net::lookup_host((host, 443))
+    let addr = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, 443)))
         .await
+        .ok()?
         .ok()?
         .find(|a| match a.ip() {
             std::net::IpAddr::V4(ip) => {
@@ -58,24 +72,51 @@ async fn fetch(url: Url) -> Option<String> {
         .build()
         .ok()?;
     let mut r = client.get(url).send().await.ok()?;
+    let mime = r
+        .headers()
+        .get("content-type")?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    let js_asset = asset
+        && matches!(
+            mime.as_str(),
+            "text/javascript" | "application/javascript" | "application/json" | "text/css"
+        );
     if r.status() != 200
-        || !r
-            .headers()
-            .get("content-type")?
-            .to_str()
-            .ok()?
-            .starts_with("text/")
+        || (!js_asset
+            && !matches!(
+                mime.as_str(),
+                "text/html"
+                    | "application/xhtml+xml"
+                    | "text/plain"
+                    | "text/xml"
+                    | "application/xml"
+                    | "application/rss+xml"
+                    | "application/pdf"
+            ))
     {
+        return None;
+    }
+    let limit = if !asset && mime == "application/pdf" {
+        pdf::LIMIT
+    } else {
+        1_500_000
+    };
+    if r.content_length().is_some_and(|n| n > limit as u64) {
         return None;
     }
     let mut bytes = vec![];
     while let Some(chunk) = r.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > 1_500_000 {
+        if bytes.len() + chunk.len() > limit {
             return None;
         }
         bytes.extend_from_slice(&chunk)
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some((mime, bytes))
 }
 fn clean(el: scraper::ElementRef<'_>) -> String {
     el.text()
@@ -117,85 +158,419 @@ async fn duck(q: &str, news: bool) -> Vec<Value> {
         .await
         .unwrap_or_default()
 }
-async fn enrich(mut row: Value) -> Value {
-    if let Some(url) = row["url"]
-        .as_str()
-        .and_then(|s| Url::parse(s).ok())
-        .filter(|u| publisher(u).is_some())
-        && let Some(html) = fetch(url).await
-        && let Ok(body) = tokio::task::spawn_blocking(move || {
-            let doc = Html::parse_document(&html);
-            let sel = Selector::parse("p,article li,main li,article h2,main h2").unwrap();
-            doc.select(&sel)
-                .filter(|e| {
-                    !e.ancestors()
-                        .filter_map(scraper::ElementRef::wrap)
-                        .any(|x| {
-                            matches!(
-                                x.value().name(),
-                                "nav" | "footer" | "aside" | "form" | "script" | "style"
-                            )
-                        })
-                })
-                .map(clean)
-                .filter(|t| t.len() > 24)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .chars()
-                .take(3200)
-                .collect::<String>()
+use std::collections::HashSet;
+
+fn terms(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && !('\u{0900}'..='\u{097f}').contains(&c))
+        .filter(|x| {
+            x.chars().count() > 2
+                && !matches!(
+                    *x,
+                    "with"
+                        | "from"
+                        | "and"
+                        | "the"
+                        | "chapter"
+                        | "chapters"
+                        | "translation"
+                        | "english"
+                        | "hindi"
+                        | "story"
+                        | "stories"
+                        | "list"
+                        | "text"
+                        | "full"
+                        | "about"
+                        | "narrative"
+                        | "episodes"
+                        | "summary"
+                        | "online"
+                        | "read"
+                        | "what"
+                        | "how"
+                        | "was"
+                        | "are"
+                )
         })
-        .await
-        && body.len() > 160
-    {
-        row["evidence"] = json!(format!(
-            "{}\n{}",
-            row["evidence"].as_str().unwrap_or_default(),
-            body
-        ));
-        row["edition"] = json!("Web search excerpt and page text");
-    }
-    row
+        .map(String::from)
+        .filter(|x| seen.insert(x.clone()))
+        .take(22)
+        .collect()
 }
-pub async fn retrieve(q: &str, related: Option<&str>, news: bool) -> Result<Value, String> {
-    let mut found = tokio::time::timeout(Duration::from_secs(10), search(q, news))
-        .await
-        .unwrap_or_default();
-    if found.len() < 3
-        && let Some(other) = related
-    {
-        found.extend(
-            tokio::time::timeout(Duration::from_secs(10), search(other, news))
-                .await
-                .unwrap_or_default(),
-        )
-    }
-    let mut domains = std::collections::HashSet::new();
-    let rows = found
-        .into_iter()
-        .filter(|r| {
-            r["url"]
-                .as_str()
-                .and_then(|s| Url::parse(s).ok())
-                .and_then(|u| publisher(&u).map(String::from))
-                .is_some_and(|d| domains.insert(d))
+
+fn score(text: &str, keys: &[String]) -> usize {
+    let lower = text.to_lowercase();
+    keys.iter().filter(|k| lower.contains(k.as_str())).count()
+}
+
+fn visible(el: &scraper::ElementRef<'_>) -> bool {
+    !el.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .any(|x| {
+            matches!(
+                x.value().name(),
+                "nav" | "header" | "footer" | "aside" | "form" | "script" | "style" | "noscript"
+            ) || x.attr("hidden").is_some()
+                || x.attr("aria-hidden") == Some("true")
         })
-        .take(4)
-        .collect::<Vec<_>>();
-    if rows.len() < 2 {
-        return Err(
-            "Web search could not find two usable publishers. Try a different search.".into(),
-        );
+}
+
+// Keep relevant paragraphs with context, in reading order. A long contents
+// page or preface should not crowd out the actual passage or its resolution.
+fn passages(doc: &Html, keys: &[String]) -> String {
+    let sel = Selector::parse(
+        "p,blockquote,main li,article li,h1,h2,h3,h4,td,pre,div.verse,div.translation",
+    )
+    .unwrap();
+    let mut seen = HashSet::new();
+    let mut lines = Vec::new();
+    for element in doc.select(&sel).filter(visible).take(2500) {
+        if element.select(&sel).next().is_some() {
+            continue;
+        }
+        let text = clean(element);
+        if text.len() < 14 || !seen.insert(text.clone()) {
+            continue;
+        }
+        let mut buf = String::new();
+        for word in text.split_whitespace().filter(|w| w.len() < 500) {
+            if !buf.is_empty() {
+                buf.push(' ');
+            }
+            buf.push_str(word);
+            if buf.len() >= 540 {
+                lines.push(std::mem::take(&mut buf));
+            }
+        }
+        if !buf.is_empty() {
+            lines.push(buf);
+        }
     }
-    let out = futures_util::stream::iter(rows.into_iter().map(|r| async {
-        tokio::time::timeout(Duration::from_secs(5), enrich(r.clone()))
+    rank_lines(lines, keys)
+}
+fn rank_lines(lines: Vec<String>, keys: &[String]) -> String {
+    let scores: Vec<_> = lines.iter().map(|s| score(s, keys)).collect();
+    let mut order: Vec<_> = (0..lines.len()).collect();
+    order.sort_by_key(|&i| {
+        std::cmp::Reverse(
+            4 * scores[i]
+                + i.checked_sub(1).map_or(0, |j| scores[j])
+                + scores.get(i + 1).copied().unwrap_or_default()
+                + usize::from(i + 2 >= lines.len()),
+        )
+    });
+    let mut selected = vec![];
+    let mut budget = 3100;
+    for i in order {
+        let n = lines[i].chars().count() + 1;
+        if n <= budget {
+            selected.push(i);
+            budget -= n;
+        }
+        if budget < 60 {
+            break;
+        }
+    }
+    selected.sort_unstable();
+    selected
+        .into_iter()
+        .map(|i| lines[i].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) type Link = (usize, Url, String);
+fn chapters(doc: &Html, base: &Url, keys: &[String]) -> Vec<Link> {
+    let mut links = Vec::new();
+    let sel = Selector::parse("a[href]").unwrap();
+    let mut seen = HashSet::new();
+    for a in doc.select(&sel).filter(visible).take(1200) {
+        let Some(mut u) = a.attr("href").and_then(|s| base.join(s).ok()) else {
+            continue;
+        };
+        u.set_fragment(None);
+        if u == *base
+            || u.as_str().len() > 1500
+            || u.query().is_some()
+            || publisher(&u).is_none()
+            || publisher(&u) != publisher(base)
+        {
+            continue;
+        }
+        let path = u.path().to_lowercase();
+        if [
+            "login",
+            "logout",
+            "account",
+            "subscribe",
+            "download",
+            "/tag/",
+            "/category/",
+            ".mp3",
+            ".zip",
+            "/search",
+        ]
+        .iter()
+        .any(|s| path.contains(s))
+        {
+            continue;
+        }
+        let label = clean(a);
+        if !(5..=450).contains(&label.len()) || !seen.insert(u.clone()) {
+            continue;
+        }
+        let hits = score(&label, keys);
+        let chapter = [
+            "chapter",
+            "section",
+            "story",
+            "translation",
+            "adhyaya",
+            "अध्याय",
+            "कथा",
+        ]
+        .iter()
+        .any(|k| label.to_lowercase().contains(k));
+        if hits > 0 || chapter {
+            links.push((hits * 3 + usize::from(chapter), u, label));
+        }
+    }
+    links.sort_by_key(|l| std::cmp::Reverse(l.0));
+    links.truncate(8);
+    links
+}
+
+fn extract(
+    html: &str,
+    keys: &[String],
+    url: &Url,
+    follow: bool,
+) -> (String, Vec<Link>, Option<String>) {
+    let doc = Html::parse_document(html);
+    let links = if follow {
+        chapters(&doc, url, keys)
+    } else {
+        vec![]
+    };
+    let title = doc
+        .select(&Selector::parse("title").unwrap())
+        .next()
+        .map(clean)
+        .filter(|t| !t.is_empty() && t.len() < 600);
+    (passages(&doc, keys), links, title)
+}
+fn needs_render(html: &str, body: &str) -> bool {
+    if body.chars().count() >= 240 {
+        return false;
+    }
+    let lower = html.to_lowercase();
+    lower.contains("<script")
+        && ![
+            "captcha",
+            "unusual traffic",
+            "verify you are human",
+            "just a moment...",
+            "access denied",
+            "cf-chl-",
+        ]
+        .iter()
+        .any(|t| lower.contains(t))
+}
+async fn read_page(
+    mut row: Value,
+    keys: Vec<String>,
+    follow: bool,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Option<(Value, Vec<Link>)> {
+    let mut url = Url::parse(row["url"].as_str()?).ok()?;
+    url.set_fragment(None);
+    publisher(&url)?;
+    let (mime, bytes) = tokio::time::timeout(Duration::from_secs(7), download(url.clone(), false))
+        .await
+        .ok()??;
+    if mime == "application/pdf" {
+        row["evidence"] = json!(pdf::read(bytes, &keys).await?);
+        row["edition"] = json!("PDF · page numbers in excerpts");
+        return Some((row, vec![]));
+    }
+    let mut edition = if row["depth"].is_number() {
+        "Linked page"
+    } else {
+        "Web page"
+    };
+    let html = if mime == "text/plain" {
+        format!(
+            "<pre>{}</pre>",
+            reader::escape(&String::from_utf8_lossy(&bytes))
+        )
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    drop(bytes);
+    let base = url.clone();
+    let k = keys.clone();
+    let ((mut body, mut links, title), dynamic) = tokio::task::spawn_blocking(move || {
+        let data = extract(&html, &k, &base, follow);
+        let dynamic = (mime == "text/html" && needs_render(&html, &data.0)).then_some(html);
+        (data, dynamic)
+    })
+    .await
+    .ok()?;
+    if let Some(html) = dynamic
+        && let Ok(permit) = slots.try_acquire()
+    {
+        permit.forget();
+        if let Some(rendered) = reader::render(&url, html).await {
+            let (text, more, _) =
+                tokio::task::spawn_blocking(move || extract(&rendered, &keys, &url, follow))
+                    .await
+                    .ok()?;
+            links.extend(more);
+            if text.len() > body.len() {
+                body = text;
+                edition = "Rendered page";
+            }
+        }
+    }
+    if body.chars().count() >= 120 {
+        if let Some(t) = title {
+            row["title"] = json!(t)
+        }
+        row["edition"] = json!(edition);
+        row["evidence"] = json!(body);
+    }
+    Some((row, links))
+}
+
+pub(crate) fn readable(row: &Value) -> bool {
+    row["edition"] != "Web search excerpt"
+        && row["evidence"]
+            .as_str()
+            .is_some_and(|s| s.chars().count() >= 35)
+}
+fn relevance(row: &Value, keys: &[String]) -> usize {
+    let title = row["title"].as_str().unwrap_or("");
+    let text = row["evidence"].as_str().unwrap_or("");
+    let title_hits = score(title, keys);
+    // A tangential "related articles" link can mention the same deity
+    // without addressing the event. Require a closer match for a deep link.
+    if (row["edition"] == "Linked page" || row["depth"].is_number())
+        && keys.len() >= 5
+        && title_hits < 2
+        && score(text, keys) < keys.len().div_ceil(2).min(5)
+    {
+        return 0;
+    }
+    let hits = title_hits * 2 + score(text, keys);
+    if (hits == 0 && !keys.is_empty())
+        || (keys.len() >= 4 && score(&format!("{title} {text}"), keys) < 2)
+    {
+        return 0;
+    }
+    let host = row["url"]
+        .as_str()
+        .and_then(|url| Url::parse(url).ok())
+        .and_then(|url| publisher(&url).map(String::from))
+        .unwrap_or_default();
+    let penalty = if matches!(
+        host.as_str(),
+        "instagram.com"
+            | "youtube.com"
+            | "facebook.com"
+            | "pinterest.com"
+            | "reddit.com"
+            | "tiktok.com"
+    ) {
+        4
+    } else {
+        0
+    };
+    let bonus = if ["chapter", "translation", "samhita", "अध्याय", "verse"]
+        .iter()
+        .any(|x| title.to_lowercase().contains(x))
+        || host.contains(".gov.")
+        || host.ends_with(".gov")
+    {
+        2
+    } else {
+        0
+    };
+    (hits + bonus).saturating_sub(penalty)
+        + if row["edition"] == "Web search excerpt" {
+            0
+        } else {
+            3
+        }
+}
+
+// Discovery never opens publisher pages. The agent selects IDs to read.
+pub(crate) async fn discover(q: &str, news: bool, broad: bool, api: Vec<Value>) -> Vec<Value> {
+    let keys = terms(q);
+    let mut found = if broad {
+        search(q, news).await
+    } else {
+        discovery::search(q).await
+    };
+    found.splice(..0, api);
+    let mut urls = HashSet::new();
+    // Deduplicate after ranking so an empty result never hides another
+    // engine's useful snippet for the same URL.
+    found.sort_by_cached_key(|r| std::cmp::Reverse(relevance(r, &keys)));
+    found.retain(|r| {
+        r["url"]
+            .as_str()
+            .and_then(|s| Url::parse(s).ok())
+            .is_some_and(|u| publisher(&u).is_some())
+            && urls.insert(r["url"].clone())
+    });
+    found.retain(|r| relevance(r, &keys) > 0);
+    let mut sites = std::collections::HashMap::new();
+    found.retain(|r| {
+        let Some(u) = r["url"].as_str().and_then(|s| Url::parse(s).ok()) else {
+            return false;
+        };
+        let Some(site) = publisher(&u) else {
+            return false;
+        };
+        let count = sites.entry(site.to_owned()).or_insert(0);
+        *count += 1;
+        *count <= 2
+    });
+    found.truncate(8);
+    found
+}
+
+pub(crate) fn limit(name: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|x| x.parse::<usize>().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+pub(crate) async fn open_pages(
+    batch: Vec<(usize, Value, String)>,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Vec<(usize, Option<(Value, Vec<Link>)>)> {
+    futures_util::stream::iter(batch.into_iter().map(|(id, mut row, focus)| {
+        let slots = slots.clone();
+        async move {
+            // A blocked page must never promote the discovery snippet to evidence.
+            row["evidence"] = Value::Null;
+            let result = tokio::time::timeout(
+                Duration::from_secs(limit("KATHA_FETCH_SECONDS", 14, 2, 20) as u64),
+                read_page(row, terms(&focus), true, slots),
+            )
             .await
-            .unwrap_or(r)
+            .ok()
+            .flatten();
+            (id, result)
+        }
     }))
-    .buffered(4)
-    .collect::<Vec<_>>()
-    .await;
-    Ok(json!(out))
+    .buffer_unordered(limit("KATHA_FETCH_CONCURRENCY", 4, 1, 4))
+    .collect()
+    .await
 }
 
 #[test]
@@ -216,6 +591,46 @@ fn diverse_sources() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["url"], "https://test.org/c");
 }
+#[test]
+fn crawler_guards_and_deep_passages() {
+    let base = Url::parse("https://example.org/index").unwrap();
+    let html = format!(
+        r#"<main>{}<p>Vishnu and Brahma seek the end of the pillar of fire.</p>
+    <a href="/chapter">Chapter 8 Brahma Vishnu</a><a href="https://127.0.0.1/test">Chapter Brahma</a>
+    <a href="https://en.wikipedia.org/wiki/Shiva">Chapter Brahma</a>
+    <a href="/logout">Chapter Brahma</a><a href="/test?delete=yes">Chapter Vishnu</a>
+    <footer><p>Vishnu and Brahma tracking footer</p></footer></main>"#,
+        (0..400)
+            .map(|i| format!("<p>Long unrelated introduction {i}.</p>"))
+            .collect::<String>()
+    );
+    let doc = Html::parse_document(&html);
+    let k = terms("Brahma Vishnu pillar");
+    let text = passages(&doc, &k);
+    assert!(text.contains("pillar of fire") && !text.contains("tracking footer"));
+    let links = chapters(&doc, &base, &k);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].1.path(), "/chapter");
+}
+#[test]
+fn skip_tangential_links() {
+    let keys = terms("Shiva Purana Brahma Vishnu infinite pillar fire");
+    let mut row = json!({"title":"Shiva and Parvati","edition":"Linked page","evidence":"Shiva and Parvati in the Purana"});
+    assert_eq!(relevance(&row, &keys), 0);
+    row["title"] = json!("Brahma and Vishnu at the pillar of fire");
+    assert!(relevance(&row, &keys) > 0);
+}
+#[test]
+fn direct_search_links() {
+    let html = r#"<div><a href="/url?q=https%3A%2F%2Fexample.org%2Fchapter"><h3>Chapter one</h3></a><div class="VwiC3b">A full search result excerpt the reader can verify.</div></div><a href="https://en.wikipedia.org"><h3>Wikipedia</h3></a>"#;
+    let rows = html_links(html, true);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["url"], "https://example.org/chapter");
+    assert!(!readable(&rows[0]));
+    let mut page = rows[0].clone();
+    page["edition"] = json!("Web page");
+    assert!(readable(&page));
+}
 fn rss(xml: &str) -> Vec<Value> {
     xml.split("<item>").skip(1).take(12).filter_map(|item|{
         let item=item.split_once("</item>")?.0;
@@ -231,9 +646,75 @@ fn rss(xml: &str) -> Vec<Value> {
         Some(json!({"title":title,"url":url.as_str(),"evidence":text.chars().take(600).collect::<String>(),"edition":"Web search excerpt"}))
     }).collect()
 }
+fn html_links(html: &str, google: bool) -> Vec<Value> {
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse(if google {
+        "a[href]"
+    } else {
+        "ol > li > a[href]"
+    })
+    .unwrap();
+    let heading = Selector::parse("h3").unwrap();
+    let block = Selector::parse(if google {
+        ".VwiC3b, .BNeawe, [data-sncf]"
+    } else {
+        "div"
+    })
+    .unwrap();
+    let mut seen = HashSet::new();
+    doc.select(&selector).filter_map(|a|{
+        let href=a.attr("href")?;
+        let mut url=if google && href.starts_with("/url?"){
+            let raw=Url::parse("https://www.google.com/").ok()?.join(href).ok()?;
+            Url::parse(&raw.query_pairs().find(|(k,_)|k=="q"||k=="url")?.1).ok()?
+        }else{Url::parse(href).ok()?};
+        publisher(&url)?;
+        url.set_fragment(None);
+        if url.as_str().len()>1800 || !seen.insert(url.clone()){return None}
+        let title=if google{
+            if let Some(h)=a.select(&heading).next(){clean(h)}else if href.starts_with("/url?"){clean(a)}else{return None}
+        }else{clean(a)};
+        if title.len()<5 || title.len()>600{return None;}
+        let excerpt=a.ancestors().filter_map(scraper::ElementRef::wrap).take(3)
+            .flat_map(|node|node.select(&block)).map(clean)
+            .find(|s|s.len()>=35 && !s.starts_with(&title)).unwrap_or_default();
+        Some(json!({"url":url.as_str(),"title":title,"edition":"Web search excerpt","evidence":excerpt.chars().take(600).collect::<String>()}))
+    }).take(10).collect()
+}
+async fn web_links(q: &str, news: bool, google: bool) -> Vec<Value> {
+    let mut url = Url::parse(if google {
+        "https://www.google.com/search"
+    } else {
+        "https://search.yahoo.co.jp/search"
+    })
+    .unwrap();
+    url.query_pairs_mut().append_pair(
+        if google { "q" } else { "p" },
+        &format!("{q} -site:wikipedia.org"),
+    );
+    if google {
+        url.query_pairs_mut().append_pair("safe", "active");
+        if news {
+            url.query_pairs_mut().append_pair("tbs", "qdr:w");
+        }
+    }
+    let Some(html) = fetch(url).await else {
+        return vec![];
+    };
+    tokio::task::spawn_blocking(move || html_links(&html, google))
+        .await
+        .unwrap_or_default()
+}
+fn merge(rows: &mut Vec<Value>, batch: Vec<Value>, engine: &str) {
+    #[cfg(test)]
+    eprintln!("{} returned {} candidates", engine, batch.len());
+    for mut row in batch {
+        row["engine"] = json!(engine);
+        rows.push(row);
+    }
+}
 async fn search(q: &str, news: bool) -> Vec<Value> {
-    let mut rows = duck(q, news).await;
-    if rows.len() < 3 {
+    let bing = async {
         let mut url = Url::parse("https://www.bing.com/search").unwrap();
         url.query_pairs_mut()
             .append_pair("q", &format!("{q} -site:wikipedia.org"))
@@ -242,12 +723,36 @@ async fn search(q: &str, news: bool) -> Vec<Value> {
             url.query_pairs_mut().append_pair("filters", "ex1:\"ez2\"");
         }
         if let Some(xml) = fetch(url).await {
-            rows.extend(
-                tokio::task::spawn_blocking(move || rss(&xml))
-                    .await
-                    .unwrap_or_default(),
-            );
+            tokio::task::spawn_blocking(move || rss(&xml))
+                .await
+                .unwrap_or_default()
+        } else {
+            vec![]
         }
+    };
+    let deadline = Duration::from_secs(7);
+    let (g, b, d) = tokio::join!(
+        tokio::time::timeout(deadline, web_links(q, news, true)),
+        tokio::time::timeout(deadline, bing),
+        tokio::time::timeout(deadline, duck(q, news))
+    );
+    let mut rows = vec![];
+    merge(&mut rows, g.unwrap_or_default(), "Google");
+    merge(&mut rows, b.unwrap_or_default(), "Bing");
+    merge(&mut rows, d.unwrap_or_default(), "DuckDuckGo");
+    let keys = terms(q);
+    let relevant = rows
+        .iter()
+        .filter(|r| relevance(r, &keys) >= keys.len().clamp(2, 4))
+        .count();
+    if relevant < 3 || rows.iter().all(|r| r["engine"] == "Bing") {
+        merge(
+            &mut rows,
+            tokio::time::timeout(deadline, web_links(q, news, false))
+                .await
+                .unwrap_or_default(),
+            "Yahoo Japan",
+        );
     }
     rows
 }

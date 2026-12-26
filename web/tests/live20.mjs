@@ -1,6 +1,8 @@
 import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 assert.equal(process.env.KATHA_LIVE_CHECK, "yes");
+const fiction = process.argv.includes("--fiction");
+const minutes = fiction ? 1 : 20;
 const browser = await chromium.launch({ args: ["--mute-audio"] });
 const page = await browser.newPage();
 const api = (op, id) =>
@@ -24,7 +26,7 @@ const prompt = async (text) => {
   await button("Send").click();
 };
 try {
-  await page.addInitScript(() => {
+  await page.addInitScript((minutes) => {
     const m = (window.metrics = {
       ready: 0,
       closed: 0,
@@ -68,11 +70,23 @@ try {
           if (d.ready) {
             m.start ??= performance.now();
             m.ready++;
+            this.send(JSON.stringify({ captions: true }));
             log("ready");
           }
           if (d.error || d.notice)
             log(String(d.error || d.notice).slice(0, 105));
           if (d.job) m.job = d.job;
+          if (d.job && d.state === "Preparing" && d.flush)
+            m.accepted ??= performance.now();
+          if (d.delegated === true && m.question) m.delegated = true;
+          if (d.caption && m.question && !m.resume) {
+            m.answerText = (m.answerText || "") + d.caption;
+            m.answered = /ब्रह्म|विष्ण|Brahm|Vishnu/i.test(m.answerText);
+          }
+          if (d.verified !== undefined && d.section === minutes - 1) {
+            m.endSamples = d.samples;
+            m.ends = (m.ends || 0) + 1;
+          }
           if (d.verified !== undefined)
             m[d.verified ? "verified" : "unverified"]++;
           if (d.turnEnd) m.turns++;
@@ -91,7 +105,15 @@ try {
         if (typeof v !== "string") m.mic++;
         else {
           const d = JSON.parse(v);
-          if (d.text) log("typed request");
+          if (d.text) {
+            log("typed request");
+            m.request ??= performance.now();
+            if (d.text.includes("रुको")) {
+              m.question = performance.now();
+              m.qCursor = [m.section, m.played];
+            }
+            if (d.text.includes("continue")) m.resume = performance.now();
+          }
           if (d.event === "underrun" || d.event === "overrun") m[d.event]++;
           if (d.played > 0 && d.job) {
             m.played = d.played;
@@ -105,27 +127,53 @@ try {
       constructor(...args) {
         super(...args);
         let prev = 0,
-          key = "";
+          key = "",
+          base = 0;
+        const post = this.port.postMessage.bind(this.port);
+        this.port.postMessage = (d, ...rest) => {
+          if (d.base) base = d.base;
+          return post(d, ...rest);
+        };
         this.port.addEventListener("message", ({ data: d }) => {
           if (d.played === undefined) return;
           const k = d.job + "/" + d.section;
-          if (key !== k || d.played < prev) prev = 0;
+          if (key !== k || d.played < prev || base) prev = base;
+          base = 0;
           const delta = Math.max(0, d.played - prev) / 24000;
           prev = d.played;
           key = k;
+          if (!delta) return;
           if (d.job) {
+            m.firstMs ??= Math.round(performance.now() - m.request);
+            if (m.resume && !m.rCursor)
+              m.rCursor = [d.section, Math.round(d.played - delta * 24000)];
+            else if (m.render !== undefined && (!m.question || m.rCursor))
+              m.maxGapMs = Math.max(
+                m.maxGapMs || 0,
+                Math.round(1000 * (d.time - m.render - delta)),
+              );
+            m.render = d.time;
+            m.current = d.section;
+            m.offset = d.played;
             if (!m.sections.includes(d.section)) {
               m.sections.push(d.section);
               log("playing " + d.section);
             }
             m.story += delta;
             m.last = performance.now();
-          } else m.other += delta;
+          } else {
+            m.other += delta;
+            if (m.accepted)
+              m.ackMs ??= Math.round(
+                performance.now() - m.accepted - delta * 1000,
+              );
+            if (m.question) m.lastAnswer = performance.now();
+          }
         });
         this.port.start();
       }
     };
-  });
+  }, minutes);
   await page.goto("http://localhost:9147");
   await page.waitForFunction(
     () =>
@@ -134,7 +182,7 @@ try {
   const p = await api("state");
   device = p.device;
   console.log(p.voice, p.writer, p.limit, p.precise);
-  assert(p.google && p.nvidia && p.limit >= 20 && !p.precise);
+  assert(p.google && p.nvidia && p.limit >= minutes && !p.precise);
   const before = new Set((await api("history")).map((x) => x[0]));
   await button("Start Live Voice Call").click();
   await page.waitForFunction(() => window.metrics.ready > 0, null, {
@@ -142,7 +190,9 @@ try {
   });
   started = performance.now();
   await prompt(
-    "कथा, मुझे शिव पुराण से शिवलिंग की उत्पत्ति की पूरी कथा हिन्दी में बीस मिनट में सुनाओ, बिल्कुल एक अच्छे कथावाचक की तरह।",
+    fiction
+      ? "एक मिनट की मौलिक कहानी सुनाओ, सोने से पहले एक बच्चे और बादल की कहानी हिन्दी में।"
+      : "कथा, मुझे शिव पुराण से शिवलिंग की उत्पत्ति की पूरी कथा हिन्दी में बीस मिनट में सुनाओ, बिल्कुल एक अच्छे कथावाचक की तरह।",
   );
   let question = 0,
     answer = 0,
@@ -151,22 +201,30 @@ try {
     failed = false,
     requestedRecovery = false;
   const elapsed = () => Math.floor((performance.now() - started) / 1000);
-  while (elapsed() < 1200) {
-    await page.waitForTimeout(1000);
+  while (elapsed() < minutes * 70 + 150) {
+    await page.waitForTimeout(250);
     const m = await page.evaluate(() => ({
       ...window.metrics,
       events: window.metrics.events.splice(0),
+      answerGap: (performance.now() - window.metrics.lastAnswer) / 1000,
       gap: (performance.now() - window.metrics.last) / 1000,
     }));
     if (m.job && !before.has(m.job)) job = m.job;
     if (m.events.length) console.log(JSON.stringify(m.events));
-    if (elapsed() - lastReport >= 60 || elapsed() >= 1200) {
+    if (elapsed() - lastReport >= 15 || m.events.length) {
       const row = job && (await api("history")).find((x) => x[0] === job);
-      if (row?.[2] === "failed") failed = true;
+      if (row?.[2] === "failed") {
+        failed = true;
+        console.log("writer failed", row[6], row[8]);
+        break;
+      }
+      if (!job && elapsed() > 60) throw Error("No handoff");
+      if (row && row[5] !== minutes) throw Error("Wrong duration");
       console.log(
         JSON.stringify({
           s: elapsed(),
           ...m,
+          answerText: undefined,
           job: !!job,
           events: undefined,
           status: row?.[2],
@@ -176,20 +234,25 @@ try {
       );
       lastReport = elapsed();
     }
+    if (
+      m.endSamples &&
+      m.current === minutes - 1 &&
+      m.offset >= m.endSamples - 1200 &&
+      m.gap > 1.5
+    )
+      break;
+    if (m.gap > 100 || (!m.story && elapsed() > 160))
+      throw Error("Narration stalled");
     if (!(await button("End call").isVisible()))
       throw Error("Call ended early");
-    if (
-      !question &&
-      (m.story >= 300 ||
-        (elapsed() >= 300 && (failed || !m.story || m.gap > 60)))
-    ) {
+    if (!fiction && !question && m.story >= 300) {
       question = elapsed();
       answer = m.other;
       await prompt("थोड़ा रुको, ब्रह्मा और विष्णु के बीच विवाद क्यों हुआ था?");
     } else if (
       question &&
       !resumed &&
-      elapsed() - question >= 30 &&
+      m.answerGap > 2.3 &&
       m.other > answer + 1 &&
       !failed &&
       m.story
@@ -202,11 +265,31 @@ try {
       m.story &&
       m.gap > 65 &&
       (!question || resumed) &&
-      m.sections.length < 20
+      m.sections.length < minutes
     ) {
       requestedRecovery = true;
       await prompt("जहाँ रुके थे वहीं से कहानी आगे सुनाओ।");
     }
+  }
+  if (job) {
+    const sources = await api("sources", job);
+    const rows = sources.map(([, s]) => JSON.parse(s));
+    const text = rows
+      .flatMap((x) => x.sources.map((s) => s.evidence))
+      .join(" ")
+      .toLowerCase();
+    console.log(
+      "evidence",
+      JSON.stringify({
+        sections: rows.length,
+        hasSources: !!text,
+        dispute: /dispute|quarrel|fight|battle|युद्ध|विवाद/.test(text),
+        pillar: /pillar|column|स्तंभ|स्तम्भ/.test(text),
+        limits: /endless|limit|top|bottom|base|अन्त|अंत|छोर/.test(text),
+        worship: /worship|puja|pūj|venerat|पूज|अर्चन|उपासना/.test(text),
+      }),
+    );
+    if (fiction) assert(!text);
   }
   const summary = await page.evaluate(() => {
     const {
@@ -220,7 +303,29 @@ try {
       underrun,
       overrun,
     } = window.metrics;
+    const {
+      firstMs,
+      ackMs,
+      maxGapMs,
+      ends,
+      endSamples,
+      offset,
+      qCursor,
+      rCursor,
+      delegated,
+      answered,
+    } = window.metrics;
     return {
+      firstMs,
+      ackMs,
+      maxGapMs,
+      ends,
+      endSamples,
+      offset,
+      qCursor,
+      rCursor,
+      delegated,
+      answered,
       ready,
       closed,
       story,
@@ -240,12 +345,23 @@ try {
   });
   if (
     failed ||
-    !resumed ||
-    !summary.sections.includes(19) ||
-    summary.story < 1080 ||
-    summary.story > 1320 ||
+    (!fiction &&
+      (!resumed ||
+        !summary.answered ||
+        !summary.rCursor ||
+        summary.qCursor[0] !== summary.rCursor[0] ||
+        Math.abs(summary.rCursor[1] - summary.qCursor[1]) > 12000)) ||
+    summary.sections.length !== minutes ||
+    summary.ends !== 1 ||
+    summary.offset < summary.endSamples - 1200 ||
+    requestedRecovery ||
+    summary.story < minutes * 54 ||
+    summary.story > minutes * 66 ||
     summary.unverified ||
-    summary.verified < 20
+    summary.verified < minutes ||
+    summary.maxGapMs > 150 ||
+    summary.ackMs >= 2000 ||
+    summary.firstMs >= 15000
   ) {
     console.error(
       "Incomplete story or timing, interruption, or verification target missed.",
@@ -257,7 +373,11 @@ try {
   await page.waitForTimeout(750);
   if (job) {
     const row = (await api("history")).find((x) => x[0] === job);
-    if (row && row[5] === 20 && /शिव|shiva|linga/i.test(row[1]))
+    if (
+      row &&
+      row[5] === minutes &&
+      (fiction ? /cloud|बादल/i : /शिव|shiva|linga/i).test(row[1])
+    )
       await api("delete", job);
   }
   if (device) await api("revoke", device);

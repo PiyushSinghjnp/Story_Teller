@@ -1,24 +1,59 @@
 pub fn matches(script: &str, spoken: &str) -> bool {
     fn words(s: &str) -> Vec<String> {
-        s.split_whitespace()
-            .map(token)
-            .filter(|x| !x.is_empty())
-            .collect()
+        s.split(|c: char| {
+            c.is_whitespace() || matches!(c, '।' | '॥' | ',' | '!' | '?' | '—' | '–' | '…')
+        })
+        .map(token)
+        .filter(|x| !x.is_empty())
+        .collect()
     }
     let a = words(script);
     let b = words(spoken);
+    // Streaming transcripts occasionally join adjacent words or split compounds.
+    // Require the entire normalized character stream, including its ending.
+    if !a.is_empty() && a.concat() == b.concat() {
+        return true;
+    }
     if a.is_empty() || a.len().abs_diff(b.len()) > a.len() / 8 {
         return false;
     }
-    let mut i = 0;
-    let mut count = 0;
-    for x in &a {
-        if let Some(k) = b[i..].iter().take(5).position(|y| x == y) {
-            count += 1;
-            i += k + 1
-        }
+
+    if a.last() != b.last() || a.len() > 1500 || b.len() > 1500 {
+        return false;
     }
-    count * 100 >= a.len() * 92 && a.last() == b.last()
+    // Banded edit distance allows isolated ASR substitutions without losing
+    // alignment at repeated words. Reject longer holes even in long readings.
+    let limit = (a.len() * 8 / 100).min(32);
+    if a.len().abs_diff(b.len()) > limit || limit == 0 {
+        return false;
+    }
+    let mut prev: Vec<_> = (0..=b.len()).map(|i| (i, i, i)).collect();
+    let mut row = prev.clone();
+    for (i, x) in a.iter().enumerate() {
+        let start = (i + 1).saturating_sub(limit).max(1);
+        let end = (i + 1 + limit).min(b.len());
+        row[start - 1] = if start == 1 {
+            (i + 1, i + 1, i + 1)
+        } else {
+            (limit + 1, 0, 0)
+        };
+        for j in start..=end {
+            let edit =
+                |(cost, gap, worst): (usize, usize, usize)| (cost + 1, gap + 1, worst.max(gap + 1));
+            let diag = if x == &b[j - 1] {
+                (prev[j - 1].0, 0, prev[j - 1].2)
+            } else {
+                edit(prev[j - 1])
+            };
+            row[j] = diag.min(edit(row[j - 1])).min(edit(prev[j]));
+        }
+        if end < b.len() {
+            row[end + 1] = (limit + 1, 0, 0);
+        }
+        std::mem::swap(&mut prev, &mut row);
+    }
+    let (errors, _, worst) = prev[b.len()];
+    errors <= limit && worst <= 2
 }
 
 // WPM is a speaking target, not a playback speed multiplier.
@@ -145,6 +180,29 @@ fn token(word: &str) -> String {
         !c.is_alphanumeric() && !('\u{0900}'..='\u{097f}').contains(&c) || matches!(c, '।' | '॥')
     })
     .to_lowercase()
+    .replace(['\u{200c}', '\u{200d}'], "")
+    .replace('’', "'")
+    .replace('ड़', "ड़")
+    .replace('ढ़', "ढ़")
+    .replace('ज़', "ज़")
+    .replace('फ़', "फ़")
+}
+#[test]
+fn transcription_alignment() {
+    assert!(matches("मीरा गई।फिर लौटी।", "मीरा गई फिर लौटी"));
+    assert!(matches("मंदिर के बाहर वे पहुँचे।", "मंदिरके बाहर वे पहुँचे"));
+    assert!(!matches("मंदिर के बाहर वे पहुँचे।", "मंदिरके बाहर वे"));
+    assert!(matches("वह पहाड़ पर गई", "वह पहाड़ पर गई"));
+    let prefix = "one two three four five six seven eight nine ten ".repeat(6);
+    assert!(!matches(
+        &format!("{prefix}he came home again"),
+        &format!("{prefix}again")
+    ));
+    assert!(!matches(&format!("{prefix}ending"), &prefix));
+    assert!(matches(
+        &format!("{prefix}gray bird"),
+        &format!("{prefix}grey bird")
+    ));
 }
 pub fn remaining(script: &str, spoken: &str) -> Option<String> {
     let a: Vec<_> = script.split_whitespace().collect();
