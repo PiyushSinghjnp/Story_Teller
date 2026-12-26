@@ -208,7 +208,50 @@ try {
       await prompt("जहाँ रुके थे वहीं से कहानी आगे सुनाओ।");
     }
   }
-  console.log("end", elapsed(), { question, resumed, requestedRecovery });
+  const summary = await page.evaluate(() => {
+    const {
+      ready,
+      closed,
+      story,
+      other,
+      sections,
+      verified,
+      unverified,
+      underrun,
+      overrun,
+    } = window.metrics;
+    return {
+      ready,
+      closed,
+      story,
+      other,
+      sections,
+      verified,
+      unverified,
+      underrun,
+      overrun,
+    };
+  });
+  console.log("end", elapsed(), {
+    question,
+    resumed,
+    requestedRecovery,
+    ...summary,
+  });
+  if (
+    failed ||
+    !resumed ||
+    !summary.sections.includes(19) ||
+    summary.story < 1080 ||
+    summary.story > 1320 ||
+    summary.unverified ||
+    summary.verified < 20
+  ) {
+    console.error(
+      "Incomplete story or timing, interruption, or verification target missed.",
+    );
+    process.exitCode = 1;
+  }
 } finally {
   if (await button("End call").isVisible()) await button("End call").click();
   await page.waitForTimeout(750);

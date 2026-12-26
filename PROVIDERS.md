@@ -38,3 +38,5 @@ Generic delegate_task accepts task, web and news modes. The selected chat model 
 
 
 
+
+For structured requests to Nemotron 3.5 Super VL, Katha requests JSON object output using response_format. See [NVIDIA structured generation](https://docs.nvidia.com/nim/large-language-models/1.5.0/structured-generation.html). A live test of the selected hosted endpoint accepted this setting. The application still validates returned fields and story evidence. Natural-language answers continue to use ordinary text.

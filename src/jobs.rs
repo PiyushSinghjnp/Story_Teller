@@ -128,29 +128,11 @@ async fn write(a: &App, r: &sqlx::sqlite::SqliteRow) -> anyhow::Result<()> {
                 .fetch_all(d)
                 .await?;
         let (rate, target) = timing::pace(minutes, base, &measured);
-        let data = json!({"request":request,"plan":plan,"memory":memory,"previous":previous,"section":n+1,"total":minutes,"language":language,"targetWpm":rate,"targetWords":target,"final":n+1==minutes});
-        let draft=structured(c,&k,m,"Write this section only. Aim within 8 percent of targetWords. Control detail and sentence length to match the intended speaking pace. Never include timing instructions in the spoken text. Spoken narrative in requested language (natural Devanagari for Hindi), proportionally advance outlined events. No labels, filler, recap, greetings, fabricated Sanskrit or citations. End only on final section, resolve all threads then. Output {script:string,memory:{names:[],pronunciation:[],relationships:[],places:[],timeline:[],threads:[],tone:string,ending:string},claims:[{claim:string,sourceIndex:number,kind:string,locator:string}]}. Zero based source indices, locators only when given. Distinguish tradition, disputed accounts and dramatization.",data.clone()).await.map_err(anyhow::Error::msg)?;
+        let data = json!({"request":request,"fiction":r.get::<bool,_>("fiction"),"plan":plan,"assignment":assignment(&plan,n,minutes),"memory":memory,"previous":previous,"section":n+1,"total":minutes,"language":language,"targetWpm":rate,"targetWords":target,"final":n+1==minutes});
+        let draft = verified_section(c, &k, m, data).await?;
         let script = draft["script"]
             .as_str()
-            .filter(|s| s.len() > 30 && s.len() < 16000 && *s != previous)
-            .ok_or_else(|| anyhow::anyhow!("Missing or repeated section"))?;
-        let actual = script.split_whitespace().count() as i64;
-        let check=structured(c,&k,m,"Verify section against plan, previous and evidence. Reject repeated paragraphs, contradictions, missed required events, premature or incomplete ending, unsupported factual claims and invented citations. If actualWords differs by over ten percent from targetWords, also return a correctedScript near the target by changing only flexible prose without altering events, evidence, language, names or the ending. Otherwise omit correctedScript. Return {valid:boolean,correctedScript?:string}.",json!({"context":data,"draft":draft,"actualWords":actual})).await.map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            check["valid"] == true && draft["memory"].is_object(),
-            "Draft failed verification"
-        );
-        let script = check["correctedScript"]
-            .as_str()
-            .filter(|text| {
-                (actual - target).abs() * 10 > target
-                    && text.len() > 30
-                    && text.len() < 16000
-                    && *text != previous
-                    && (text.split_whitespace().count() as i64 - target).abs()
-                        < (actual - target).abs()
-            })
-            .unwrap_or(script);
+            .ok_or_else(|| anyhow::anyhow!("Missing section"))?;
         memory = draft["memory"].to_string();
         previous = script.to_string();
         let evidence = json!({"sources":plan["sources"],"claims":draft["claims"]});
@@ -214,4 +196,153 @@ fn require_both_source_passages() {
     plan["outcomeEvidence"] = plan["openingEvidence"].clone();
     assert!(!grounded(&plan, &sources));
     assert!(!grounded(&json!({}), &sources));
+}
+
+// Distribute the opening, events and resolution across the requested minutes.
+// When an event spans sections, identify the slice to develop without repeating it.
+fn assignment(plan: &Value, n: i64, minutes: i64) -> Value {
+    let mut beats = vec![&plan["beginning"]];
+    beats.extend(plan["events"].as_array().into_iter().flatten());
+    beats.push(&plan["ending"]);
+    let count = beats.len() as i64;
+    if minutes <= count {
+        return json!({"beats":beats[(n*count/minutes) as usize..((n+1)*count/minutes) as usize],"part":1,"of":1});
+    }
+    let index = ((n + 1) * count - 1) / minutes;
+    let start = index * minutes / count;
+    let end = (index + 1) * minutes / count;
+    json!({"beats":[beats[index as usize]],"part":n-start+1,"of":end-start})
+}
+
+fn rejection(check: &Value) -> &'static str {
+    match check["issue"].as_str() {
+        Some("unsupported") => "Draft contains claims without source support",
+        Some("repeat") => "Draft repeats prior narration",
+        Some("timeline") => "Draft conflicts with the story timeline",
+        Some("coverage") => "Draft missed its assigned events",
+        Some("ending") => "Draft ending is incomplete or premature",
+        _ => "Draft failed verification",
+    }
+}
+
+async fn verified_section(
+    c: &reqwest::Client,
+    k: &str,
+    m: &str,
+    mut data: Value,
+) -> anyhow::Result<Value> {
+    let previous = data["previous"].as_str().unwrap_or_default().to_owned();
+    let target = data["targetWords"].as_i64().unwrap_or_default();
+    let mut reason = "Draft failed verification";
+    data["suggestedSentences"] = json!((target + 6) / 13);
+    for _ in 0..2 {
+        let mut draft=match structured(c,k,m,concat!(
+            "Write only the assigned narrative beats in the requested language, natural Devanagari for Hindi. ",
+            "When the assignment spans several parts, develop only the specified part, continuing directly from previous. ",
+            "Use the plan for continuity. Save later events for their sections. Finish the story only when final=true. ",
+            "Aim for suggestedSentences sentences averaging 13 words each, within eight percent of targetWords. No greetings, labels, timing directions, filler or recaps. ",
+            "For nonfiction, narrate supported events only. Distinguish tradition and dramatic imagery. No invented scripture or quotations. ",
+            "If revisionReason exists, address it in a new draft. Use this JSON template with English keys. Use single quotes for any dialogue inside the script. ",
+            r#"{"script":"","memory":{"names":[],"pronunciation":[],"relationships":[],"places":[],"timeline":[],"threads":[],"tone":"","ending":""},"claims":[{"claim":"","sourceIndex":0,"kind":"","locator":""}]} "#,
+            "Use zero-based source indices. Do not invent locators. For fiction, claims may be empty."),
+            data.clone()).await {
+            Ok(draft) => draft,
+            Err(e) if e=="Writer returned invalid structure" => {
+                reason="Writer returned invalid structure";
+                data["revisionReason"]=json!("Malformed JSON. Escape quotes and line breaks and use only valid JSON.");
+                continue;
+            }
+            Err(e)=>return Err(anyhow::Error::msg(e)),
+        };
+        let script = draft["script"].as_str().unwrap_or_default();
+        let actual = script.split_whitespace().count() as i64;
+        if !draft["memory"].is_object() {
+            reason = "Writer omitted continuity memory";
+        } else if script.len() <= 30 || script.len() >= 16000 || script.trim() == previous.trim() {
+            reason = "Missing or repeated section";
+        } else {
+            let check=structured(c,k,m,concat!(
+                "Verify this one section against its assignment, prior narration and evidence. ",
+                "Only the assigned beats are due, and beats split across multiple parts need only progress until their final part. ",
+                "Future events, unresolved threads and the ending are not required before their assigned section. ",
+                "Judge the ending for completeness only if context.final=true. Reject premature endings, repetition, contradictions, omitted due events and invented citations. ",
+                "For nonfiction require evidence for factual claims, allowing clearly conveyed traditional accounts and figurative language. ",
+                "When valid but outside ten percent of targetWords, provide a correctedScript near targetWords using the exact wordsToAdd or wordsToRemove count by editing only flexible prose, preserving events, names, language, evidence and ending. ",
+                "Return JSON with valid (boolean), issue (one of none, unsupported, repeat, timeline, coverage, ending) and optional correctedScript."),
+                json!({"context":data,"draft":draft,"actualWords":actual,"wordsToAdd":(target-actual).max(0),"wordsToRemove":(actual-target).max(0)})).await.map_err(anyhow::Error::msg)?;
+            if check["valid"] == true && check["issue"].as_str().is_none_or(|s| s == "none") {
+                if let Some(text) = check["correctedScript"].as_str().filter(|text| {
+                    (actual - target).abs() * 10 > target
+                        && text.len() > 30
+                        && text.len() < 16000
+                        && text.trim() != previous.trim()
+                        && (text.split_whitespace().count() as i64 - target).abs()
+                            < (actual - target).abs()
+                }) {
+                    draft["script"] = json!(text);
+                }
+                return Ok(draft);
+            }
+            reason = rejection(&check);
+        }
+        data["revisionReason"] = json!(reason);
+    }
+    anyhow::bail!(reason)
+}
+
+#[test]
+fn each_beat_is_completed_once() {
+    let plan = json!({"beginning":"A","events":["B","C","D","E","F","G","H"],"ending":"I"});
+    for minutes in 1..=120 {
+        let mut finished = Vec::new();
+        for n in 0..minutes {
+            let a = assignment(&plan, n, minutes);
+            assert!(!a["beats"].as_array().unwrap().is_empty());
+            if a["part"] == a["of"] {
+                finished.extend(a["beats"].as_array().unwrap().clone());
+            }
+        }
+        assert_eq!(
+            json!(finished),
+            json!(["A", "B", "C", "D", "E", "F", "G", "H", "I"])
+        );
+    }
+}
+#[tokio::test]
+#[ignore = "Uses the selected NVIDIA provider for a failed test job. Requires explicit job ID and quota consent."]
+async fn verify_failed_opening() {
+    assert_eq!(std::env::var("KATHA_LIVE_CHECK").as_deref(), Ok("yes"));
+    let id = std::env::var("KATHA_TEST_JOB").unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Katha");
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("katha.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+    let row=sqlx::query("SELECT * FROM jobs WHERE id=? AND status='failed' AND plan IS NOT NULL AND writer=(SELECT writer FROM prefs) AND NOT EXISTS(SELECT 1 FROM parts WHERE job=jobs.id)").bind(id).fetch_one(&db).await.unwrap();
+    let model: &str = row.get("writer");
+    let plan: Value = serde_json::from_str(row.get("plan")).unwrap();
+    let minutes: i64 = row.get("minutes");
+    let (rate, target) = timing::pace(minutes, row.get("wpm"), &[]);
+    let data = json!({"request":row.get::<&str,_>("request"),"fiction":row.get::<bool,_>("fiction"),"plan":plan,"assignment":assignment(&plan,0,minutes),"memory":"","previous":"","section":1,"total":minutes,"language":row.get::<&str,_>("language"),"targetWpm":rate,"targetWords":target,"final":minutes==1});
+    let key = storage::vault(
+        dir.join("nvidia.dpapi").to_string_lossy().into_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    let c = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let draft = verified_section(&c, &key, model, data).await.unwrap();
+    println!(
+        "Opening accepted. Target {} words, draft {} words",
+        target,
+        draft["script"].as_str().unwrap().split_whitespace().count()
+    );
 }

@@ -79,3 +79,15 @@ For a story with no length, Katha should ask how many minutes. Reply naturally, 
 NVIDIA plans public search terms and receives excerpts for synthesis. Avoid dictating secrets. Katha sends public queries to DuckDuckGo HTML and, when results are sparse, Bing RSS, excludes Wikipedia and selects up to four distinct registrable domains. It attempts to read public HTTPS pages without cookies or redirects. When page text is unavailable it retains the search excerpt. News requests ask for a past-week filter, which upstream services may ignore. Check publication dates and follow source links for context. If fewer than two domains return usable excerpts, search reports a limitation. Search results can change, be blocked or be incomplete. No extra search key is required.
 
 
+
+### Optional 20-minute live call check
+
+This uses configured provider quota for a real-time session, including silent input. Run only when the server is idle, both keys are configured, Quick Start is selected, and the duration limit allows 20 minutes. From the project root in PowerShell with Katha running, use
+
+```powershell
+Set-Location web
+$env:KATHA_LIVE_CHECK='yes'
+try { node tests/live20.mjs } finally { Remove-Item Env:KATHA_LIVE_CHECK }
+```
+
+Headless Chromium uses a silent virtual input and muted device output. It types the Hindi Shiva Purana request through the keyboard sheet. It asks a question after five minutes of rendered narration, or at five minutes of wall time if writing failed or stalled. It sends a resume request only when playback and an answer occurred. The test ends at 20 minutes of connected test time, even if the story is incomplete. It removes the identified sample and revokes its own browser session. Console figures distinguish received story PCM, worklet playback, conversational audio, and the latency-adjusted section cursor. They cannot verify what a person heard, acoustic echo rejection, spoken interruptions or answer accuracy. A nonzero exit indicates an error or missed story checks. Because preparation and side conversations count toward the time limit, allow a separate longer run to evaluate the full ending.
