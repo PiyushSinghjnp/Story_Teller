@@ -1,0 +1,683 @@
+import { useState, useRef, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Settings,
+  Check,
+  ShieldCheck,
+  History,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Keyboard,
+  X,
+  AudioLines,
+  BookOpen,
+  Bookmark,
+  Timer,
+  Activity,
+  ChevronRight,
+  Trash2,
+} from "lucide-react";
+import "@fontsource/cormorant-garamond/latin-500.css";
+import "@fontsource/noto-sans-devanagari/devanagari-400.css";
+import "./style.css";
+import { api, Call } from "./call";
+import { ProviderCard } from "./ProviderCard";
+import { Orb } from "./orb";
+const voices = ["gemini-live-1", "gemini-4-live"];
+const names = ["Gemini Live 1", "Gemini 4 Live"];
+const clock = (s: number) =>
+  Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+function ResearchSources({
+  data,
+}: {
+  data: { source: string; entries: { title: string; url: string }[] };
+}) {
+  const [term, setTerm] = useState("");
+  const rows = data.entries.filter((x) =>
+    x.title.toLowerCase().includes(term.trim().toLowerCase()),
+  );
+  return (
+    <>
+      <p>
+        {data.source} · {data.entries.length} links
+      </p>
+      <p>
+        Source order may differ from the spoken answer. Titles can contain
+        spoilers.
+      </p>
+      <input
+        type="search"
+        aria-label="Search scripture sources"
+        placeholder="Search titles"
+        value={term}
+        onChange={(e) => setTerm(e.target.value)}
+      />
+      {!rows.length && <p>No matching titles.</p>}
+      {rows.map((x) => (
+        <article key={x.url}>
+          <a href={x.url} target="_blank" rel="noreferrer">
+            {x.title}
+          </a>
+        </article>
+      ))}
+    </>
+  );
+}
+function App() {
+  const [prefs, P] = useState<any>({ voice: voices[0] }),
+    [data, D] = useState<any>({ state: "Idle" }),
+    [sheet, S] = useState(""),
+    [feedback, F] = useState(""),
+    [history, H] = useState<any[]>([]),
+    [list, L] = useState<any[]>([]),
+    [loading, setLoading] = useState(true),
+    [savingVoice, setSavingVoice] = useState(false),
+    [online, O] = useState(navigator.onLine);
+  const dialog = useRef<HTMLDialogElement>(null),
+    call = useRef<Call | null>(null),
+    timer = useRef(0);
+  const update = (patch: Record<string, unknown>) => {
+    if (patch.ended) {
+      call.current = null;
+      clearTimeout(timer.current);
+      D({ state: "Idle", notice: patch.notice });
+      void refresh();
+      return;
+    }
+    D((x: any) => ({ ...x, ...patch }));
+  };
+  const fail = (e: Error) => {
+    F(e.message);
+    if (e.message === "Pair this device") {
+      P({ voice: voices[0] });
+      S("Pair device");
+    }
+  };
+  async function refresh() {
+    try {
+      P(await api("state"));
+      H(await api("history"));
+    } catch (e) {
+      if ((e as Error).message !== "Pair this device") fail(e as Error);
+      else P({ voice: voices[0] });
+    } finally {
+      setLoading(false);
+    }
+  }
+  function open(title: string, op = "", id = "") {
+    L([]);
+    F("");
+    S(title);
+    if (op) void api(op, id).then(L).catch(fail);
+  }
+  useEffect(() => {
+    void refresh();
+    const on = () => {
+      O(navigator.onLine);
+      if (navigator.onLine) void refresh();
+    };
+    const close = () => call.current?.stop();
+    window.addEventListener("online", on);
+    window.addEventListener("offline", on);
+    window.addEventListener("pagehide", close);
+    return () => {
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", on);
+      window.removeEventListener("pagehide", close);
+    };
+  }, []);
+  useEffect(() => {
+    if (sheet && !dialog.current?.open) dialog.current?.showModal();
+    else if (!sheet) dialog.current?.close();
+    if (
+      sheet === "History" ||
+      history.some((x) => ["writing", "queued"].includes(x[2]))
+    ) {
+      const i = setInterval(refresh, 4000);
+      return () => clearInterval(i);
+    }
+  }, [sheet, history.length, history[0]?.[2]]);
+  const paired = !!prefs.device;
+  function settings() {
+    open(paired ? "Settings" : "Pair device");
+  }
+  async function action(
+    op: string,
+    id = "",
+    value: unknown = "",
+    msg = "Saved",
+  ) {
+    F("Checking…");
+    try {
+      await api(op, id, value);
+      await refresh();
+      F(msg);
+    } catch (e) {
+      fail(e as Error);
+    }
+  }
+  function start(id = "", test = false, mark = false) {
+    if (!paired || !prefs.google || !voices.includes(prefs.voice)) {
+      settings();
+      return;
+    }
+    if (call.current) return;
+    S("");
+    D({ state: "Connecting", muted: test, job: id });
+    try {
+      call.current = new Call(update, id, test, mark);
+      void call.current.start();
+    } catch {
+      update({ ended: true, notice: "Web Audio unavailable" });
+    }
+  }
+  const live = data.state !== "Idle";
+  const selector = (
+    <div className="voices" role="group" aria-label="Voice model">
+      {names.map((name, i) => (
+        <button
+          disabled={live || loading || savingVoice}
+          aria-pressed={prefs.voice === voices[i]}
+          key={name}
+          onClick={async () => {
+            if (!paired) return settings();
+            if (prefs.voice === voices[i]) return;
+            setSavingVoice(true);
+            try {
+              await api("voice", "", voices[i]);
+              P((old: any) => ({ ...old, voice: voices[i] }));
+              F("");
+            } catch (e) {
+              fail(e as Error);
+              update({ notice: (e as Error).message });
+            } finally {
+              setSavingVoice(false);
+            }
+          }}
+        >
+          {prefs.voice === voices[i] && <Check size={16} />}
+          {name}
+        </button>
+      ))}
+    </div>
+  );
+  const recent = history.find((x) => x[2] !== "cancelled" && x[8]);
+  return (
+    <main>
+      <header>
+        <button
+          aria-label="History"
+          disabled={loading}
+          onClick={() => (paired ? open("History") : settings())}
+        >
+          <History />
+        </button>
+        <h1>Katha</h1>
+        <button aria-label="Settings" disabled={loading} onClick={settings}>
+          <Settings />
+        </button>
+      </header>
+      <div className="scene">
+        <Orb state={data.state} />
+      </div>
+      <div className="bottom">
+        <div role="status">
+          {!online ? (
+            <b>Disconnected · waiting for network</b>
+          ) : live ? (
+            <>
+              <h2>{data.state}</h2>
+              {data.job && (
+                <>
+                  <small>
+                    {data.title || "Your story"} · {clock(data.position || 0)}
+                    {data.wpm ? " · " + data.wpm + " WPM target" : ""}
+                  </small>
+                  <progress
+                    value={data.position || 0}
+                    max={(data.minutes || 120) * 60}
+                  />
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <h2>What shall I tell you?</h2>
+              <p>Hindi, English or Hinglish</p>
+            </>
+          )}
+        </div>
+        {data.notice && <small>{data.notice}</small>}
+        {live && data.working && (
+          <button
+            className="link"
+            onClick={() => call.current?.send({ stopTask: true })}
+          >
+            Stop task
+          </button>
+        )}
+        {live && data.discovery && (
+          <button className="link" onClick={() => open("Research sources")}>
+            <BookOpen size={17} /> {data.discovery.source}{" "}
+            <ChevronRight size={15} />
+          </button>
+        )}
+        {live && data.accept && (
+          <button
+            className="gold"
+            onClick={() =>
+              call.current?.send({ resume: data.accept, accepted: true })
+            }
+          >
+            Accept best-effort replay
+          </button>
+        )}
+        {!live ? (
+          <>
+            {!voices.includes(prefs.voice) && (
+              <b>Choose a voice before connecting</b>
+            )}
+            {selector}
+            <button
+              disabled={!online || loading || savingVoice}
+              className="gold"
+              onClick={() => start()}
+            >
+              <AudioLines /> Start Live Voice Call
+            </button>
+            {recent ? (
+              <button className="link" onClick={() => start(recent[0])}>
+                Resume · {String(recent[1]).slice(0, 29)}{" "}
+                <ChevronRight size={16} />
+              </button>
+            ) : (
+              <button className="link" disabled={loading} onClick={settings}>
+                {loading
+                  ? "Connecting…"
+                  : paired
+                    ? "Voice & privacy"
+                    : "Pair this device"}{" "}
+                <ChevronRight size={16} />
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="controls">
+              <button
+                aria-label={data.muted ? "Unmute" : "Mute"}
+                onClick={() =>
+                  data.muted
+                    ? call.current
+                        ?.unmute()
+                        .catch(() =>
+                          update({ notice: "Microphone unavailable" }),
+                        )
+                    : call.current?.mute()
+                }
+              >
+                {data.muted ? <MicOff /> : <Mic />}
+              </button>
+              <button
+                aria-label="End call"
+                className="red"
+                onClick={() => call.current?.stop()}
+              >
+                <PhoneOff />
+              </button>
+              <button aria-label="Keyboard" onClick={() => open("Keyboard")}>
+                <Keyboard />
+              </button>
+            </div>
+            <div className="tools">
+              {data.job && (
+                <>
+                  <button
+                    aria-label="Sources"
+                    onClick={() => open("Sources", "sources", data.job)}
+                  >
+                    <BookOpen />
+                  </button>
+                  <button
+                    aria-label="Bookmark"
+                    onClick={() =>
+                      void action("bookmark", data.job).then(() =>
+                        update({ notice: "Check History for bookmark" }),
+                      )
+                    }
+                  >
+                    <Bookmark />
+                  </button>
+                </>
+              )}
+              <button
+                aria-label="Sleep timer"
+                onClick={() => open("Sleep timer")}
+              >
+                <Timer />
+              </button>
+              {data.job && (
+                <button
+                  onClick={() => {
+                    call.current?.flush();
+                    call.current?.send({ cut: true, generating: true });
+                    void action("cancel", data.job);
+                    update({ job: "" });
+                  }}
+                >
+                  Cancel story
+                </button>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+      <dialog ref={dialog} aria-label={sheet} onCancel={() => S("")}>
+        <div className="bar">
+          <h2>{sheet}</h2>
+          <button aria-label="Close" onClick={() => S("")}>
+            <X />
+          </button>
+        </div>
+        {feedback && <p role="status">{feedback}</p>}
+        {sheet === "Pair device" && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const code = String(
+                new FormData(e.currentTarget).get("code"),
+              ).trim();
+              void api("pair", "", "", code)
+                .then(refresh)
+                .then(() => open("Settings"))
+                .catch(() => F("Invalid or used code"));
+            }}
+          >
+            <p>
+              Enter the one-time code from the Katha terminal or another paired
+              device.
+            </p>
+            <input
+              name="code"
+              required
+              aria-label="Pairing code"
+              autoComplete="off"
+              placeholder="Pairing code"
+            />
+            <button className="gold">Pair device</button>
+          </form>
+        )}
+        {sheet === "Settings" && (
+          <>
+            <div className="safety">
+              <ShieldCheck size={18} /> Gemini handles voice. Your selected
+              NVIDIA model processes questions, research and writing. Public
+              search terms go to online sources.
+            </div>
+            <ProviderCard
+              provider="google"
+              saved={prefs.google}
+              writer={prefs.writer}
+              live={live || savingVoice}
+              refresh={refresh}
+              testVoice={() => start("", true)}
+            >
+              {selector}
+            </ProviderCard>
+            <ProviderCard
+              provider="nvidia"
+              saved={prefs.nvidia}
+              writer={prefs.writer}
+              live={live}
+              refresh={refresh}
+              testVoice={() => {}}
+            />
+            <details className="storyOptions">
+              <summary>Story preferences</summary>
+              <label>
+                Timing
+                <select
+                  disabled={live}
+                  value={prefs.precise ? "precise" : "quick"}
+                  onChange={(e) =>
+                    action("precise", "", e.target.value === "precise")
+                  }
+                >
+                  <option value="quick">Quick Start</option>
+                  <option value="precise">
+                    Precise Duration · render before listening
+                  </option>
+                </select>
+              </label>
+              <label>
+                Default style
+                <select
+                  value={prefs.style}
+                  onChange={(e) => action("style", "", e.target.value)}
+                >
+                  {[
+                    "Kathavachak",
+                    "Cinematic",
+                    "Documentary",
+                    "Bedtime",
+                    "Suspense",
+                    "Friendly",
+                    "Audiobook",
+                  ].map((x) => (
+                    <option key={x}>{x}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Maximum minutes per story
+                <input
+                  type="number"
+                  min="1"
+                  max="120"
+                  defaultValue={prefs.limit}
+                  onBlur={(e) => action("limit", "", +e.target.value)}
+                />
+              </label>
+              <p>
+                Quick Start uses approximate timing. Precise Duration renders
+                the story first and may use extra quota. Writing continues after
+                hang-up.
+              </p>
+            </details>
+            <details>
+              <summary>Voice & privacy</summary>
+              <p>
+                Microphone and playback run together. Speak over narration to
+                interrupt. The provider controls turn-taking. Anyone using this
+                laptop can open local Katha unless local pairing is enabled.
+              </p>
+            </details>
+            <button onClick={() => open("Devices", "devices")}>
+              Paired devices
+            </button>
+            <button onClick={() => open("Diagnostics", "events")}>
+              <Activity /> Diagnostics
+            </button>
+            <button disabled={live} onClick={() => action("reset")}>
+              Reset preferences
+            </button>
+          </>
+        )}
+        {sheet === "Devices" && (
+          <>
+            <button
+              onClick={() =>
+                api("invite")
+                  .then((x) => F("One-time code · " + x))
+                  .catch(fail)
+              }
+            >
+              Pair another device
+            </button>
+            {list.map(([id, t]) => (
+              <article key={id}>
+                {id === prefs.device ? "This device" : id.slice(0, 7)} ·{" "}
+                {new Date(t * 1000).toLocaleString()}
+                <button
+                  onClick={() =>
+                    api("revoke", id)
+                      .then(() =>
+                        id === prefs.device
+                          ? location.reload()
+                          : open("Devices", "devices"),
+                      )
+                      .catch(fail)
+                  }
+                >
+                  Revoke
+                </button>
+              </article>
+            ))}
+          </>
+        )}
+        {sheet === "History" &&
+          (history.length ? (
+            history.map(
+              ([id, title, status, n, pos, min, error, mark, count]) => (
+                <article key={id}>
+                  <h3>{title}</h3>
+                  <small>
+                    {status} · {count}/{min} sections ·{" "}
+                    {clock(n * 60 + pos / 24000)} estimated {error}{" "}
+                    {mark &&
+                      " · Bookmark " +
+                        clock(
+                          +mark.split(":")[0] * 60 + mark.split(":")[1] / 24000,
+                        )}
+                  </small>
+                  <div>
+                    <button
+                      disabled={!count || live || status === "cancelled"}
+                      onClick={() => start(id)}
+                    >
+                      Resume
+                    </button>
+                    {mark && (
+                      <button
+                        disabled={live || status === "cancelled"}
+                        onClick={() => start(id, false, true)}
+                      >
+                        From bookmark
+                      </button>
+                    )}
+                    <button onClick={() => open("Sources", "sources", id)}>
+                      Sources
+                    </button>
+                    <button onClick={() => action("cancel", id)}>Cancel</button>
+                    <button
+                      aria-label="Delete"
+                      onClick={() => action("delete", id)}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                </article>
+              ),
+            )
+          ) : (
+            <p>Your stories will appear here.</p>
+          ))}
+        {sheet === "Research sources" && data.discovery && (
+          <ResearchSources data={data.discovery} />
+        )}
+        {sheet === "Sources" && (
+          <>
+            <p>Full story notes may contain spoilers.</p>
+            {list.map(([n, x]) => {
+              const { sources, claims } = JSON.parse(x);
+              return (
+                <details key={n}>
+                  <summary>Section {n + 1}</summary>
+                  {sources.map((s: any) => (
+                    <article key={s.url}>
+                      <a href={s.url} target="_blank" rel="noreferrer">
+                        {s.title}
+                      </a>
+                      <p>{s.edition}</p>
+                      {s.evidence}
+                    </article>
+                  ))}
+                  {Array.isArray(claims) &&
+                    claims.map((c: any, i: number) => (
+                      <p key={i}>
+                        {String(c?.kind)} · {String(c?.claim)} ·{" "}
+                        {sources[c?.sourceIndex]?.title || "No linked source"}{" "}
+                        {String(c?.locator || "")}
+                      </p>
+                    ))}
+                </details>
+              );
+            })}
+          </>
+        )}
+        {sheet === "Diagnostics" && (
+          <>
+            <p>Usage and cost unknown. Times are local.</p>
+            <button
+              onClick={() =>
+                api("clear")
+                  .then(() => L([]))
+                  .catch(fail)
+              }
+            >
+              Clear events
+            </button>
+            {list.map(([t, c, e, m, id], i) => (
+              <article key={i}>
+                {new Date(t * 1000).toLocaleString()} · {c} · {e} · {m}{" "}
+                {id.slice(0, 6)}
+              </article>
+            ))}
+          </>
+        )}
+        {sheet === "Keyboard" && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              call.current?.send({
+                text: new FormData(e.currentTarget).get("text"),
+              });
+              S("");
+            }}
+          >
+            <input
+              aria-label="Message"
+              name="text"
+              required
+              autoFocus
+              placeholder="Type to Katha"
+            />
+            <button>Send</button>
+          </form>
+        )}
+        {sheet === "Sleep timer" &&
+          [10, 20, 30, 60, 0].map((n) => (
+            <button
+              key={n}
+              onClick={() => {
+                clearTimeout(timer.current);
+                if (n)
+                  timer.current = window.setTimeout(
+                    () => call.current?.stop(),
+                    60000 * n,
+                  );
+                S("");
+                update({
+                  notice: n ? "Sleep timer · " + n + " min" : "Timer off",
+                });
+              }}
+            >
+              {n ? n + " minutes" : "Off"}
+            </button>
+          ))}
+      </dialog>
+    </main>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

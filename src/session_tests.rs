@@ -1,0 +1,293 @@
+use super::*;
+use tokio::io::DuplexStream;
+use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+async fn receive(peer: &mut WebSocketStream<DuplexStream>) -> Value {
+    let v = peer.next().await.unwrap().unwrap();
+    serde_json::from_slice(&v.into_data()).unwrap()
+}
+async fn case(model: &'static str, request: &str) {
+    let (x, y) = tokio::io::duplex(65536);
+    let ws = WebSocketStream::from_raw_socket(x, Role::Client, None).await;
+    let mut peer = WebSocketStream::from_raw_socket(y, Role::Server, None).await;
+    let (out, mut rx) = mpsc::channel(256);
+    let (hi, mut ctrl) = mpsc::channel(10);
+    let (mic, mut audio) = mpsc::channel(10);
+    let (_input, mut incoming) = mpsc::channel(10);
+    let d = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&d).await.unwrap();
+    sqlx::query("UPDATE prefs SET writer='fixture'")
+        .execute(&d)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices(id,token) VALUES('id','token')")
+        .execute(&d)
+        .await
+        .unwrap();
+    let a = App {
+        db: d.clone(),
+        c: reqwest::Client::new(),
+        pair: Default::default(),
+        remote: String::new(),
+        call: Arc::new(tokio::sync::Semaphore::new(1)),
+    };
+    let task = tokio::spawn(async move {
+        let mut s = Story {
+            model: model.into(),
+            ..Default::default()
+        };
+        let mut handle = String::new();
+        let r = session(
+            ws,
+            &a,
+            "token",
+            &out,
+            &mut ctrl,
+            &mut audio,
+            &mut incoming,
+            "call",
+            model,
+            &mut handle,
+            &mut s,
+        )
+        .await;
+        (r, handle)
+    });
+    assert_eq!(
+        receive(&mut peer).await["setup"]["model"],
+        format!("models/{model}")
+    );
+    peer.send(wire(json!({"setupComplete":{},"sessionResumptionUpdate":{"resumable":true,"newHandle":"handle"}}))).await.unwrap();
+    rx.recv().await.unwrap();
+    peer.send(wire(json!({"toolCall":{"functionCalls":[{"id":"list1","name":"list_scripture_stories","args":{"scripture":"http://localhost"}}]}}))).await.unwrap();
+    let lookup = receive(&mut peer).await;
+    assert_eq!(
+        lookup["toolResponse"]["functionResponses"][0]["id"],
+        "list1"
+    );
+    assert!(lookup["toolResponse"]["functionResponses"][0]["response"]["error"].is_string());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs")
+            .fetch_one(&d)
+            .await
+            .unwrap(),
+        0
+    );
+    peer.send(wire(json!({"toolCall":{"functionCalls":[{"id":"ask","name":"start_story","args":{"request":request,"fiction":false}}]}}))).await.unwrap();
+    assert_eq!(
+        receive(&mut peer).await["toolResponse"]["functionResponses"][0]["response"]["needs_duration"],
+        true
+    );
+    peer.send(wire(json!({"toolCall":{"functionCalls":[{"id":"task","name":"delegate_task","args":{"mode":"unsupported","request":"test"}}]}}))).await.unwrap();
+    let answer = receive(&mut peer).await;
+    assert_eq!(answer["toolResponse"]["functionResponses"][0]["id"], "task");
+    assert!(answer["toolResponse"]["functionResponses"][0]["response"]["error"].is_string());
+    let f = json!({"id":"start","name":"start_story","args":{"request":request,"fiction":false,"minutes":20}});
+    peer.send(wire(json!({"toolCall":{"functionCalls":[f.clone(),f]}})))
+        .await
+        .unwrap();
+    let result = receive(&mut peer).await;
+    let job = result["toolResponse"]["functionResponses"][0]["response"]["accepted"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs")
+            .fetch_one(&d)
+            .await
+            .unwrap(),
+        1
+    );
+    peer.send(wire(
+        json!({"toolCall":{"functionCalls":[{"id":"next","name":"next_section"}]}}),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    mic.send(vec![1, 2, 3, 4].into()).await.unwrap();
+    assert_eq!(
+        receive(&mut peer).await["realtimeInput"]["audio"]["data"],
+        "AQIDBA=="
+    );
+    sqlx::query("INSERT INTO parts(job,n,script) VALUES(?,0,'आरंभ')")
+        .bind(job)
+        .execute(&d)
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(&mut peer).await["toolResponse"]["functionResponses"][0]["response"]["script"],
+        "आरंभ"
+    );
+    peer.send(wire(
+        json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"AQIDBA=="}}]}}}),
+    ))
+    .await
+    .unwrap();
+    while let Some(B::Text(x)) = rx.recv().await {
+        if x.contains("pcm") {
+            break;
+        }
+    }
+    mic.send(vec![5, 6].into()).await.unwrap();
+    assert_eq!(
+        receive(&mut peer).await["realtimeInput"]["audio"]["data"],
+        "BQY="
+    );
+    peer.send(wire(
+        json!({"toolCall":{"functionCalls":[{"id":"pending","name":"next_section"}]}}),
+    ))
+    .await
+    .unwrap();
+    peer.send(wire(json!({"serverContent":{"interrupted":true}})))
+        .await
+        .unwrap();
+    assert!(
+        rx.recv()
+            .await
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("flush")
+    );
+    let ack = receive(&mut peer).await;
+    assert_eq!(ack["toolResponse"]["functionResponses"][0]["id"], "pending");
+    assert_eq!(
+        ack["toolResponse"]["functionResponses"][0]["scheduling"],
+        "SILENT"
+    );
+    // The provider noticed the interruption before the browser control frame.
+    hi.send(json!({"cut":true,"gen":1,"generating":true}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    peer.send(wire(
+        json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"CQo="}}]}}}),
+    ))
+    .await
+    .unwrap();
+    let reply = timeout(Duration::from_millis(500), async {
+        while let Some(B::Text(x)) = rx.recv().await {
+            let frame: Value = serde_json::from_str(&x).unwrap();
+            if frame.get("pcm").is_some() {
+                return frame;
+            }
+        }
+        Value::Null
+    })
+    .await
+    .expect("late local cut swallowed the reply");
+    assert_eq!(reply["pcm"], "CQo=");
+    let gen_id = reply["gen"].as_u64().unwrap();
+    hi.send(json!({"cut":true,"gen":gen_id,"generating":true}))
+        .await
+        .unwrap();
+    assert!(
+        rx.recv()
+            .await
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("flush")
+    );
+    peer.send(wire(
+        json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"AAAA"}}]}}}),
+    ))
+    .await
+    .unwrap();
+    peer.send(wire(json!({"serverContent":{"turnComplete":true}})))
+        .await
+        .unwrap();
+    assert!(
+        rx.recv()
+            .await
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("turnEnd")
+    );
+    peer.send(wire(json!({"goAway":{}}))).await.unwrap();
+    let (r, h) = task.await.unwrap();
+    assert_eq!(r.unwrap_err().to_string(), "GoAway");
+    assert_eq!(h, "handle")
+}
+#[tokio::test]
+async fn duplex_matrix() {
+    for model in [ONE, FOUR] {
+        for prompt in [
+            "शिव पुराण की कथा",
+            "Tell me the story of Shiva",
+            "Shiva की story सुनाओ",
+        ] {
+            timeout(Duration::from_secs(6), case(model, prompt))
+                .await
+                .unwrap()
+        }
+    }
+}
+#[tokio::test]
+async fn chapter_resume() {
+    let d = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&d).await.unwrap();
+    sqlx::query("INSERT INTO jobs(id,minutes,status) VALUES ('fixture',20,'ready')")
+        .execute(&d)
+        .await
+        .unwrap();
+    let (out, mut rx) = mpsc::channel(64);
+    let mut s = Story {
+        id: "fixture".into(),
+        model: ONE.into(),
+        ..Default::default()
+    };
+    for n in 0..20 {
+        let text = match n {
+            0 => "एक बार ब्रह्मा और विष्णु में विवाद हुआ।",
+            4 => "उनके सामने ज्योति का स्तंभ प्रकट हुआ।",
+            19 => "दोनों ने शिव को नमन किया। कथा समाप्त हुई।",
+            _ => "ज्योति की खोज जारी रही।",
+        };
+        sqlx::query("INSERT INTO parts(job,n,script,evidence) VALUES('fixture',?,?, '[]')")
+            .bind(n)
+            .bind(text)
+            .execute(&d)
+            .await
+            .unwrap();
+        s.script = text.into();
+        s.words = text.into();
+        s.pcm = vec![n as u8; 48000];
+        s.finish(&d, &out).await.unwrap();
+        assert!(
+            rx.recv()
+                .await
+                .unwrap()
+                .to_text()
+                .unwrap()
+                .contains("\"verified\":true")
+        );
+        cursor(&d, "fixture", n, 2400).await.unwrap();
+        if n == 4 {
+            let question =
+                json!({"name":"source_question","args":{"question":"ब्रह्मा और विष्णु कौन थे?"}});
+            let context = s.tool(&question, &d, &out, "call").await.unwrap().unwrap();
+            assert!(!context.to_string().contains("समाप्त"));
+            let resume = json!({"name":"resume_story","args":{"request":"Okay, अब जहाँ रुके थे वहीं से continue करो।"}});
+            s.tool(&resume, &d, &out, "call").await.unwrap();
+            rx.recv().await.unwrap();
+            let r = s.replay.as_ref().unwrap();
+            assert_eq!((r.section, r.offset), (4, 2400));
+            s.pump(&d, &out).await.unwrap();
+            rx.recv().await.unwrap();
+            s.invalidate();
+            s.n = 5;
+        }
+    }
+    assert_eq!(s.n, 20);
+    assert!(s.replay(&d, &out, 19, 0, false).await.unwrap());
+    s.model = FOUR.into();
+    assert!(!s.replay(&d, &out, 19, 0, false).await.unwrap());
+}

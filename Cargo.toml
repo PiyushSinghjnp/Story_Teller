@@ -1,0 +1,29 @@
+[workspace]
+members=["."]
+resolver="2"
+[package]
+name="katha"
+version="0.1.0"
+edition="2024"
+[dependencies]
+axum={version="0.8",features=["ws"]}
+tokio={version="1",features=["full"]}
+serde={version="1",features=["derive"]}
+serde_json="1"
+sqlx={version="0.8",default-features=false,features=["sqlite","runtime-tokio","macros","migrate"]}
+reqwest={version="0.12",default-features=false,features=["rustls-tls","json","stream"]}
+tokio-tungstenite={version="0.28",features=["rustls-tls-webpki-roots"]}
+futures-util="0.3"
+base64="0.22"
+uuid={version="1",features=["v4"]}
+sha2="0.10"
+rust-embed="8"
+mime_guess="2"
+anyhow="1"
+scraper = "0.24"
+psl = "2"
+[profile.dev]
+debug=0
+[profile.release]
+opt-level=2
+

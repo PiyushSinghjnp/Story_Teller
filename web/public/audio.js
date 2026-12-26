@@ -1,0 +1,290 @@
+// Both sides of the device clock run here. React never schedules samples.
+class Duplex extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.gain = 1;
+    this.muted = true;
+    this.q = [];
+    this.size = 0;
+    this.pos = 0;
+    this.ref = new Float32Array(8192);
+    this.low = new Float32Array(8192);
+    this.clean = new Float32Array(320);
+    this.coarse = new Float32Array(80);
+    this.nextEcho = 0;
+    this.rejected = -1;
+    this.gap = 0;
+    this.wait = 0;
+    this.tail = 0;
+    this.ri = 0;
+    this.floor = 0.002;
+    this.reset();
+    this.port.onmessage = ({ data: d }) => {
+      if (d.resetSequence) this.rejected = -1;
+      if (d.flush) this.clear();
+      if (d.route) {
+        this.ref.fill(0);
+        this.low.fill(0);
+        this.tail = 0;
+        this.near = 0;
+        this.floor = 0.002;
+      }
+      if (d.mute !== undefined) {
+        this.muted = d.mute;
+        this.reset();
+      }
+      if (d.samples) {
+        if (d.gen <= this.rejected) return;
+        if (!this.q.length && d.stream)
+          this.wait = Math.ceil(sampleRate * (this.gap > 0 ? 0.075 : 0.05));
+        this.gap = 0;
+        if (this.size + d.samples.length > 24000 * 125) {
+          this.port.postMessage({ event: "overrun" });
+          return;
+        }
+        this.q.push(d);
+        this.size += d.samples.length;
+      }
+    };
+  }
+  reset() {
+    this.clean.fill(0);
+    this.coarse.fill(0);
+    this.input = new Int16Array(320);
+    this.i = 0;
+    this.phase = 0;
+    this.sum = 0;
+    this.refsum = 0;
+    this.near = 0;
+  }
+  clear() {
+    this.q = [];
+    this.size = 0;
+    this.pos = 0;
+    this.gain = 1;
+    this.wait = 0;
+    this.gap = 0;
+    this.active = false;
+    this.key = "";
+    this.near = 0;
+  }
+  // Match 4-sample box-filtered waveforms first, then refine at 16 kHz.
+  // The 512 ms speaker history also covers delayed echo after queue drain.
+  matchEcho() {
+    const ref = this.ref,
+      start = this.ri - 320;
+    const low = this.low;
+    let micPower = 0;
+    for (let i = 0; i < 320; i += 4) {
+      const x =
+        this.clean[i] +
+        this.clean[i + 1] +
+        this.clean[i + 2] +
+        this.clean[i + 3];
+      this.coarse[i >> 2] = x;
+      micPower += x * x;
+    }
+    let best = 0,
+      delay = 0;
+    for (let lag = 0; lag <= 6400; lag += 4) {
+      let dot = 0,
+        power = 0;
+      for (let j = 0; j < 80; j += 2) {
+        const r = low[(start - lag + 4 * j + 3) & 8191];
+        dot += this.coarse[j] * r;
+        power += r * r;
+      }
+      const score = (dot * dot) / (power + 1e-8);
+      if (score > best) {
+        best = score;
+        delay = lag;
+      }
+    }
+    if (best < micPower * 0.048) return false;
+    let gain = 0,
+      peak = 0,
+      aligned = 0;
+    for (let lag = Math.max(0, delay - 5); lag <= delay + 5; lag++) {
+      let dot = 0,
+        power = 0;
+      for (let j = 0; j < 320; j++) {
+        const r = ref[(start - lag + j) & 8191];
+        dot += this.clean[j] * r;
+        power += r * r;
+      }
+      const g = dot / (power + 1e-9);
+      if (dot * g > peak && Math.abs(g) < 2.5) {
+        peak = dot * g;
+        gain = g;
+        aligned = lag;
+      }
+    }
+    if (peak < this.energy * 0.29) return false;
+    // Subtract the matched speaker component only. Keep simultaneous speech.
+    for (let i = 0; i < 320; i++)
+      this.clean[i] -= gain * ref[(start - aligned + i) & 8191];
+    let residual = 0;
+    for (let i = 0; i < 320; i++) residual += this.clean[i] ** 2;
+    if (residual > 1e-5) {
+      // A nearby second path handles fractional delays and early reflections.
+      let second = 0,
+        extra = 0,
+        level = 0;
+      for (let lag = Math.max(0, aligned - 6); lag <= aligned + 96; lag++) {
+        let dot = 0,
+          power = 0;
+        for (let i = 0; i < 320; i += 2) {
+          const r = ref[(start - lag + i) & 8191];
+          dot += this.clean[i] * r;
+          power += r * r;
+        }
+        const g = dot / (power + 1e-9);
+        if (dot * g > second && Math.abs(g) < 1.5) {
+          second = dot * g;
+          extra = lag;
+          level = g;
+        }
+      }
+      if (second > 0.09 * residual) {
+        for (let i = 0; i < 320; i++)
+          this.clean[i] -= level * ref[(start - extra + i) & 8191];
+      }
+    }
+    return true;
+  }
+  frame() {
+    let power = 0;
+    for (let i = 0; i < 320; i++) {
+      const x = this.input[i] / 32768;
+      this.clean[i] = x;
+      power += x * x;
+    }
+    this.energy = power;
+    const echo = power > 0.00032 && this.tail > 0 && this.matchEcho();
+    this.tail = Math.max(0, this.tail - 1);
+    if (echo && !this.echo && currentTime >= this.nextEcho) {
+      this.port.postMessage({ event: "echo" });
+      this.nextEcho = currentTime + 2;
+    }
+    this.echo = echo;
+    let residual = 0;
+    for (let i = 0; i < 320; i++) residual += this.clean[i] ** 2;
+    const rms = Math.sqrt(residual / 320);
+    // Only gate very small correlated tails. Preserve the residual on double talk.
+    const quiet = echo && (rms < 0.0025 || residual < power * 0.008);
+    if (echo)
+      for (let i = 0; i < 320; i++)
+        this.input[i] = quiet
+          ? 0
+          : Math.round(
+              Math.max(-32768, Math.min(32767, this.clean[i] * 32768)),
+            );
+    const speech = !quiet && rms > Math.max(0.0035, this.floor * 2.35);
+    if (!speech && !echo)
+      this.floor = 0.96 * this.floor + 0.04 * Math.min(0.012, rms);
+    this.near = speech
+      ? Math.min(9, this.near + 1)
+      : Math.max(0, this.near - 2);
+    if (this.key && this.near >= 7 && (this.size > 0 || this.gap > 0)) {
+      const gen = this.gen;
+      this.report();
+      this.rejected = gen;
+      this.clear();
+      this.port.postMessage({ cut: true, gen });
+    }
+    this.port.postMessage({ mic: this.input.buffer, level: quiet ? 0 : rms }, [
+      this.input.buffer,
+    ]);
+    this.input = new Int16Array(320);
+    this.i = 0;
+  }
+  report() {
+    if (this.key)
+      this.port.postMessage({
+        played: this.played,
+        job: this.job,
+        section: this.section,
+        time: currentTime,
+        queued: this.size,
+        levelOut: this.level || 0,
+      });
+  }
+  process(inputs, outputs) {
+    const input = inputs[0][0],
+      out = outputs[0][0];
+    let peak = 0;
+    for (let j = 0; j < out.length; j++) {
+      let y = 0;
+      if (this.gap > 0) this.gap--;
+      if (this.wait > 0) this.wait--;
+      else if (this.q.length) {
+        const p = this.q[0],
+          key = p.gen + "/" + p.job + "/" + p.section;
+        if (this.key !== key) {
+          this.report();
+          this.key = key;
+          this.gen = p.gen;
+          this.stream = p.stream;
+          this.job = p.job;
+          this.section = p.section;
+          this.played = p.base || 0;
+        }
+        const i = Math.floor(this.pos),
+          a = p.samples[i],
+          b = p.samples[i + 1] ?? this.q[1]?.samples[0] ?? a;
+        this.gain += ((this.near >= 2 ? 0.18 : 1) - this.gain) * 0.006;
+        y = ((a + (b - a) * (this.pos - i)) / 32768) * this.gain;
+        const step = 24000 / sampleRate;
+        this.pos += step;
+        this.played += step;
+        this.size -= step;
+        this.active = true;
+        if (this.pos >= p.samples.length) {
+          this.pos -= p.samples.length;
+          this.q.shift();
+          if (!this.q.length) {
+            this.report();
+            this.port.postMessage({ drained: true });
+            this.size = 0;
+            this.gap = this.stream ? Math.floor(sampleRate * 0.25) : 0;
+          }
+        }
+      }
+      peak = Math.max(peak, Math.abs(y));
+      out[j] = y;
+      if (!this.muted && input) {
+        let remaining = 16000;
+        while (remaining > 0) {
+          const w = Math.min(remaining, sampleRate - this.phase);
+          this.sum += w * input[j];
+          this.refsum += w * y;
+          this.phase += w;
+          remaining -= w;
+          if (this.phase >= sampleRate) {
+            const k = this.ri++ & 8191;
+            this.ref[k] = this.refsum / sampleRate;
+            this.low[k] =
+              this.ref[k] +
+              this.ref[(k - 1) & 8191] +
+              this.ref[(k - 2) & 8191] +
+              this.ref[(k - 3) & 8191];
+            if (Math.abs(this.ref[k]) > 0.001) this.tail = 23;
+            this.input[this.i++] = Math.max(
+              -32768,
+              Math.min(32767, Math.round((this.sum / sampleRate) * 32768)),
+            );
+            this.phase = this.sum = this.refsum = 0;
+            if (this.i === 320) this.frame();
+          }
+        }
+      }
+    }
+    this.level = peak;
+    if (!this.wait && this.q.length && currentTime - (this.last || 0) > 0.08) {
+      this.report();
+      this.last = currentTime;
+    }
+    return true;
+  }
+}
+registerProcessor("duplex", Duplex);
