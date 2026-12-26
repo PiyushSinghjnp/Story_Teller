@@ -268,7 +268,10 @@ impl Story {
                         out,
                         json!({"job":self.id,"flush":true,"working":false,"state":"Preparing"}),
                     )?;
-                    return Ok(Some(json!({"accepted":self.id,"next":"next_section"})));
+                    self.waiting = Some(f.clone());
+                    return Ok(Some(
+                        json!({"accepted":self.id,"delivery":"script follows automatically"}),
+                    ));
                 }
                 Err(e) => return Ok(Some(json!({"error":e}))),
             }
@@ -503,7 +506,11 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         send(out,json!({"notice":r.get::<Option<String>,_>("error").unwrap_or_else(||"Story writing failed".into()),"state":"Listening"}))?;
         json!({"error":r.get::<Option<String>,_>("error")})}
         else{continue};
-        s.waiting=None;priority.try_send(wire(response(&f,result)))?;
+        let more=result["script"].is_string() && result["last"]==false;
+        let mut reply=response(&f,result);
+        reply["toolResponse"]["functionResponses"][0]["willContinue"]=json!(more);
+        if !more{s.waiting=None;}
+        priority.try_send(wire(reply))?;
         }}
         }
         m=source.next()=>{
@@ -515,6 +522,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if v.get("setupComplete").is_some(){ready=true;send(out,json!({"state":"Listening","ready":true}))?;event(d,"live","connected",model,id).await;}
         if v["sessionResumptionUpdate"]["resumable"]==false{handle.clear()}
         if v["sessionResumptionUpdate"]["resumable"]==true{*handle=v["sessionResumptionUpdate"]["newHandle"].as_str().unwrap_or("").into()}
+        if let Some(ids)=v["toolCallCancellation"]["ids"].as_array() && s.waiting.as_ref().is_some_and(|f|ids.contains(&f["id"])){s.waiting=None;}
         if v.get("goAway").is_some(){anyhow::bail!("GoAway")}
         let sc=&v["serverContent"];
         if sc["interrupted"]==true{Lookup::cancel(&mut lookup,&priority)?;s.take_floor(&priority)?;s.playing_story=false;s.invalidate();s.discard=false;send(out,json!({"flush":true,"working":false,"state":"Listening","notice":"","gen":s.generation}))?;}
@@ -550,7 +558,12 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
           send(out,json!({"notice":"Working with NVIDIA…","discovery":null,"working":true}))?;
           continue
         }
-        if let Some(result)=s.tool(f,d,out,id).await?{let mut answer=response(f,result);
+        if let Some(result)=s.tool(f,d,out,id).await?{
+        let accepted=result["accepted"].is_string();
+        let pending=result["pending"]==true;
+        let mut answer=response(f,result);
+        if accepted{answer["toolResponse"]["functionResponses"][0]["willContinue"]=json!(true);}
+        if pending{answer["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");}
         if f["name"]=="next_section"&&s.interrupted{answer["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");}
         priority.try_send(wire(answer))?;}
         }}

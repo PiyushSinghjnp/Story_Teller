@@ -42,3 +42,5 @@ Timing estimates account for the selected language and pace, measured audio and 
 The current Nemotron 3.5 Super VL selection completed one live Hindi story with cross-site retrieval. First narration latency and generated duration missed the Quick Start targets. See TEST_REPORT.md for the measured limits.
 
 The writer assigns the opening, events and resolution to specific sections. It can attempt one revision per rejected draft, so extra NVIDIA requests may incur costs. The current implementation stops on repeated rejection. Verification of the revised opening alone does not establish delivery of a complete 20-minute story.
+
+The prepared 15-minute narration check reached the ending on Gemini 4 Live with automatic section transitions. One passage failed transcript matching. Interrupted, incomplete sections can restart at the section boundary. On-demand fiction generation stopped after one passage in the separate test. See TEST_REPORT.md for timing, limitations and reproduction.

@@ -109,3 +109,40 @@ Separate read-only opening tests reused the failed test plan. Two attempts encou
 
 After changes, cargo fmt --check, cargo test --locked (17 passed, 3 opt-in checks ignored), cargo clippy --all-targets --locked -- -D warnings, node --check tests/live20.mjs, npm.cmd test (8 passed), npm.cmd run lint and npm.cmd run build passed. The accelerated 20-minute audio fixture is separate from the real call.
 The release build (cargo build --release --locked) and npm.cmd run e2e (five Playwright tests) passed. The restarted local service returned HTTP 200.
+
+### Fifteen-minute real-time narration and spoken interruption
+
+The ordinary spoken story request created a 15-minute job but writing stopped after one passage with a coverage error. The original playback path stalled at boundaries. A separate audio test used 15 prepared Hindi fiction passages totaling 3,056 words, authored by the selected NVIDIA model with the opt-in test helper. This fixture bypassed the normal outline and section verification process. Audio was generated live with Gemini 4 Live through the Katha Rust WebSocket session. No prerecorded narration was supplied.
+
+The first prepared run lost the local server early. After restart, three sections rendered with repeated continuation requests before stalling. The final run used multiple responses on the same nonblocking Gemini tool call. It began from the first passage with the test audio cache cleared. It used one connection and no extra continuation requests at boundaries.
+
+| Metric | Observed |
+|---|---|
+| Call | 961 s, no disconnects before hang-up |
+| Received story PCM | 918.89 s |
+| Browser AudioWorklet rendered story | 917.65 s including repeated material, +1.96% vs 900 s |
+| Conversation rendered | 7.25 s |
+| First story PCM / first worklet report | 6.274 / 6.367 s from connection |
+| First local cut | 172 ms from approximate injected speech onset, excludes physical output latency |
+| Second cut | 2,883 ms from the same onset, during a premature response |
+| Interruption | 429 s of story, passage 8, saved cursor 294,800 samples at 24 kHz |
+| Resume | 5.815 s after resume speech began, repeated 12.28 s from passage start |
+| Transcripts | 14 of 15 passed the matcher. Passage 12 failed. Ending passed and rendered through sample 1,200,960 of 1,200,960 |
+| Boundary proxy | About 0.6 to 1.2 s between server completion and next worklet progress. This exceeds 150 ms and is not an acoustic silence measurement |
+| Worklet counters | No reported underruns or overruns |
+
+The test failed its strict acceptance criteria. The reply included a lake reference. Full answer accuracy and exact wording were not established. The harness originally overwrote the first cut with the second in its summary. Timestamped events recorded both. The updated check retains the first cut and fails on extra cuts or resume drift above 500 ms. Physical microphone, speaker, Bluetooth and iPhone behavior remain untested. The browser device output was muted. Microsoft David supplied only English test listener speech through a virtual microphone. No physical microphone was opened. The temporary prepared job was deleted and the server reported the call ended.
+
+To reproduce on Windows with PowerShell 7 and Microsoft David Desktop, start the release server on loopback with the saved models, Quick Start and a limit of at least 15 minutes. Use an idle server and allow quota for 15 text requests and a long voice session. From the project root run the following. An aborted prepared test can leave its labeled sample in History for retry or deletion.
+
+```powershell
+$env:KATHA_LIVE_CHECK='yes'
+try {
+    cargo test --locked --bin katha prepare_narration_test -- --ignored --nocapture
+    if ($LASTEXITCODE) { throw 'Preparation failed' }
+    Push-Location web
+    try { node tests/live15.mjs --prepared } finally { Pop-Location }
+} finally { Remove-Item Env:KATHA_LIVE_CHECK }
+```
+
+For an independent on-demand writing check, use node tests/live15.mjs without --prepared from web with the same opt-in. Offline verification passed cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (17 passed, four opt-in checks ignored), cargo build --release --locked and node --check tests/live15.mjs.

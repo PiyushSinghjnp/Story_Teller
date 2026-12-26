@@ -100,11 +100,10 @@ async fn case(model: &'static str, request: &str) {
             .unwrap(),
         1
     );
-    peer.send(wire(
-        json!({"toolCall":{"functionCalls":[{"id":"next","name":"next_section"}]}}),
-    ))
-    .await
-    .unwrap();
+    assert_eq!(
+        result["toolResponse"]["functionResponses"][0]["willContinue"],
+        true
+    );
     tokio::time::sleep(Duration::from_millis(240)).await;
     mic.send(vec![1, 2, 3, 4].into()).await.unwrap();
     assert_eq!(
@@ -135,11 +134,23 @@ async fn case(model: &'static str, request: &str) {
         receive(&mut peer).await["realtimeInput"]["audio"]["data"],
         "BQY="
     );
-    peer.send(wire(
-        json!({"toolCall":{"functionCalls":[{"id":"pending","name":"next_section"}]}}),
-    ))
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO parts(job,n,script) VALUES(?,1,'अगला')")
+        .bind(job)
+        .execute(&d)
+        .await
+        .unwrap();
+    peer.send(wire(json!({"serverContent":{"turnComplete":true}})))
+        .await
+        .unwrap();
+    let next = receive(&mut peer).await;
+    let next = &next["toolResponse"]["functionResponses"][0];
+    assert_eq!(next["id"], "start");
+    assert_eq!(next["response"]["script"], "अगला");
+    assert_eq!(next["willContinue"], true);
+    for expected in ["verified", "turnEnd", "wpm"] {
+        let msg = rx.recv().await.unwrap();
+        assert!(msg.to_text().unwrap().contains(expected));
+    }
     peer.send(wire(json!({"serverContent":{"interrupted":true}})))
         .await
         .unwrap();
@@ -152,7 +163,7 @@ async fn case(model: &'static str, request: &str) {
             .contains("flush")
     );
     let ack = receive(&mut peer).await;
-    assert_eq!(ack["toolResponse"]["functionResponses"][0]["id"], "pending");
+    assert_eq!(ack["toolResponse"]["functionResponses"][0]["id"], "start");
     assert_eq!(
         ack["toolResponse"]["functionResponses"][0]["scheduling"],
         "SILENT"
