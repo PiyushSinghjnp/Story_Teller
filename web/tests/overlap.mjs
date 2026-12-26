@@ -29,12 +29,14 @@ try {
     });
     let link,
       cut,
+      started = false,
       frames = 0;
     await page.routeWebSocket("**/live", (ws) => {
       link = ws;
       ws.onMessage((m) => {
         if (typeof m !== "string") frames++;
         else if (JSON.parse(m).cut) cut = JSON.parse(m);
+        else if (JSON.parse(m).event === "first played") started = true;
       });
       ws.send(JSON.stringify({ ready: true, state: "Listening" }));
     });
@@ -48,6 +50,7 @@ try {
     send(8, 1, "story");
     await page.getByText("Narrating").waitFor();
     await expect.poll(() => frames).toBeGreaterThan(6);
+    await expect.poll(() => started).toBe(true);
     await page.evaluate(() => window.near());
     await expect.poll(() => cut?.gen).toBe(8);
     const previous = frames;

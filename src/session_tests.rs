@@ -302,3 +302,108 @@ async fn chapter_resume() {
     s.model = FOUR.into();
     assert!(!s.replay(&d, &out, 19, 0, false).await.unwrap());
 }
+#[tokio::test]
+async fn interrupted_prefix_survives_restart_and_repairs_truncation() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO jobs(id,minutes,status,section,offset) VALUES('test',1,'ready',0,294800)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let script = "मीरा चली और उसे झील मिली।";
+    sqlx::query("INSERT INTO parts(job,n,script) VALUES('test',0,?)")
+        .bind(script)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (out, mut rx) = mpsc::channel(64);
+    let original = Story {
+        model: FOUR.into(),
+        id: "test".into(),
+        words: "मीरा चली".into(),
+        script: script.into(),
+        pcm: vec![8; 320000 * 2],
+        ..Default::default()
+    };
+    original.checkpoint(&db).await.unwrap();
+    drop(original);
+    let mut fresh = Story {
+        model: ONE.into(),
+        id: "test".into(),
+        ..Default::default()
+    };
+    assert!(!fresh.restore_prefix(&db, &out, 294800).await.unwrap());
+    fresh.model = FOUR.into();
+    let resume = json!({"name":"resume_story","id":"resume"});
+    assert!(fresh.tool(&resume, &db, &out, "c").await.unwrap().is_none());
+    let mut audio = 0;
+    while let Ok(B::Text(raw)) = rx.try_recv() {
+        let m: Value = serde_json::from_str(&raw).unwrap();
+        if let Some(bytes) = m["pcm"].as_str() {
+            audio += B64.decode(bytes).unwrap().len() / 2;
+        } else {
+            assert_eq!(m["base"], 294800)
+        }
+    }
+    assert_eq!(audio, 25200);
+    assert_eq!(fresh.suffix.take().unwrap(), "और उसे झील मिली।");
+    fresh.script = script.into();
+    fresh.words.push_str("और उसे");
+    fresh.pcm.extend(vec![7; 24000]);
+    fresh.finish(&db, &out).await.unwrap();
+    assert_eq!(fresh.n, 0);
+    assert_eq!(fresh.suffix.take().unwrap(), "झील मिली।");
+    fresh.script = script.into();
+    fresh.words.push_str("झील मिली।");
+    fresh.pcm.extend(vec![6; 24000]);
+    fresh.finish(&db, &out).await.unwrap();
+    assert_eq!(fresh.n, 1);
+    let row: (i64, bool, bool) =
+        sqlx::query_as("SELECT samples,verified,prefix_pcm IS NULL FROM parts WHERE job='test'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(row, (344000, true, true));
+}
+#[tokio::test]
+async fn never_skip_near_empty_turn() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query("INSERT INTO jobs(id,minutes,status) VALUES('tiny',15,'ready')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (out, _rx) = mpsc::channel(10);
+    let mut s = Story {
+        id: "tiny".into(),
+        model: FOUR.into(),
+        n: 11,
+        waiting: Some(json!({"id":"t"})),
+        ..Default::default()
+    };
+    for attempt in 0..2 {
+        s.script = "story ".repeat(81);
+        s.words = "OK".into();
+        s.pcm = if attempt == 0 { vec![1; 43200] } else { vec![] };
+        s.finish(&db, &out).await.unwrap();
+        assert_eq!(s.n, 11);
+        assert!(s.script.is_empty());
+        assert_eq!(
+            sqlx::query_scalar::<_, bool>("SELECT paused FROM jobs")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            attempt == 1
+        );
+    }
+}

@@ -57,6 +57,10 @@ pub async fn api(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Re
     let authorized = valid(&a.db, &key).await;
     let automatic = op == "state" && !authorized && local_access(&h);
     if op == "pair" || automatic {
+        sqlx::query("DELETE FROM devices WHERE created<=unixepoch()-2592000")
+            .execute(&a.db)
+            .await
+            .ok();
         let mut code = a.pair.lock().await;
         if !automatic && (code.is_empty() || v["code"] != *code) {
             return StatusCode::UNAUTHORIZED.into_response();
@@ -122,7 +126,7 @@ async fn action(a: &App, key: &str, op: &str, v: &Value) -> anyhow::Result<Value
     let val = v["value"].as_str().unwrap_or("").trim();
     match op{
 "state"=>return Ok(json!({"precise":r.get::<bool,_>("precise"),"voice":voice_id,"writer":writer,"style":r.get::<String,_>("style"),"limit":r.get::<i64,_>("limit_min"),"google":configured("google").await,"nvidia":configured("nvidia").await,"device":sqlx::query_scalar::<_,String>("SELECT id FROM devices WHERE token=?").bind(key).fetch_one(d).await?})),
-"precise"=>{sqlx::query("UPDATE prefs SET precise=?").bind(v["value"].as_bool().unwrap_or(false)).execute(d).await?;}
+"precise"=>{anyhow::ensure!(v["value"].is_boolean(),"Invalid duration mode");sqlx::query("UPDATE prefs SET precise=?").bind(v["value"].as_bool().unwrap_or(false)).execute(d).await?;}
 "reset"=>{sqlx::query("UPDATE prefs SET precise=0,voice='gemini-live-1',writer='',style='Kathavachak',limit_min=120").execute(d).await?;}
 "voice"=>{anyhow::ensure!(voice(val)&&v["value"]==val,"Choose a supported voice model");sqlx::query("UPDATE prefs SET voice=?").bind(val).execute(d).await?;}
 "writer"|"style"=>{if op=="writer"{let k=secret("nvidia",None).await.map_err(anyhow::Error::msg)?;anyhow::ensure!(!k.is_empty()&&catalog(&a.c,&k).await.map_err(anyhow::Error::msg)?.iter().any(|s|s==val),"Choose a listed writer")}anyhow::ensure!(!val.is_empty()&&val.len()<180,"Invalid preference");sqlx::query(if op=="writer"{"UPDATE prefs SET writer=?"}else{"UPDATE prefs SET style=?"}).bind(val).execute(d).await?;}
@@ -136,12 +140,14 @@ if op=="catalog"{return Ok(json!(catalog(&a.c,&k).await.map_err(anyhow::Error::m
 anyhow::ensure!(!writer.is_empty(),"Select a writer");
 chat(&a.c,&k,writer,"Respond with OK",json!("test"),32).await.map_err(anyhow::Error::msg)?;}
 "devices"=>return Ok(json!(sqlx::query_as::<_,(String,i64)>("SELECT id,created FROM devices").fetch_all(d).await?)),
-"revoke"=>{sqlx::query("DELETE FROM devices WHERE id=?").bind(id).execute(d).await?;}
+"revoke"=>{anyhow::ensure!(!id.is_empty(),"Missing device");sqlx::query("DELETE FROM devices WHERE id=?").bind(id).execute(d).await?;}
 "invite"=>{let code=uid()[..12].to_owned();*a.pair.lock().await=code.clone();return Ok(json!(code))}
-"history"=>return Ok(json!(sqlx::query_as::<_,(String,String,String,i64,i64,i64,Option<String>,Option<String>,i64)>("SELECT id,request,status,section,offset,minutes,error,bookmark,(SELECT count(*) FROM parts WHERE job=jobs.id) FROM jobs ORDER BY created DESC").fetch_all(d).await?)),
+"history"=>return Ok(json!(sqlx::query_as::<_,(String,String,String,i64,i64,i64,Option<String>,Option<String>,i64,f64)>("SELECT id,request,status,section,offset,minutes,error,bookmark,(SELECT count(*) FROM parts WHERE job=jobs.id), (SELECT coalesce(sum(CASE WHEN samples>0 THEN samples*jobs.ratio/24000.0 ELSE 60.0 END),0.0) FROM parts WHERE job=jobs.id AND n<jobs.section) FROM jobs ORDER BY created DESC, rowid DESC").fetch_all(d).await?)),
 "sources"=>return Ok(json!(sqlx::query_as::<_,(i64,String)>("SELECT n,evidence FROM parts WHERE job=? ORDER BY n").bind(id).fetch_all(d).await?)),
-"bookmark"=>{sqlx::query("UPDATE jobs SET bookmark=section||':'||offset WHERE id=?").bind(id).execute(d).await?;}
+"bookmark"=>{let r=sqlx::query("UPDATE jobs SET bookmark=section||':'||offset WHERE id=? AND status!='cancelled'").bind(id).execute(d).await?;anyhow::ensure!(r.rows_affected()==1,"Story unavailable");}
 "delete"=>{sqlx::query("DELETE FROM jobs WHERE id=?").bind(id).execute(d).await?;}
+"retry"=>{let updated=sqlx::query("UPDATE jobs SET status='queued',error=NULL,owner=NULL,lease=0 WHERE id=? AND status='failed' AND minutes<=? AND writer=?").bind(id).bind(r.get::<i64,_>("limit_min")).bind(writer).execute(d).await?;
+anyhow::ensure!(updated.rows_affected()==1,"Check the saved writer and duration limit before retrying a failed story");}
 "cancel"=>{sqlx::query("UPDATE jobs SET status='cancelled',paused=1 WHERE id=?").bind(id).execute(d).await?;}
 "events"=>return Ok(json!(sqlx::query_as::<_,(i64,String,String,String,String)>("SELECT * FROM events ORDER BY rowid DESC").fetch_all(d).await?)),
 "clear"=>{sqlx::query("DELETE FROM events").execute(d).await?;}

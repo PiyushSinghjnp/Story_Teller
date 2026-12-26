@@ -251,3 +251,56 @@ test("key entry and writer choice on a phone", async ({ page }) => {
   await gem.getByText("Remove Gemini key?").click();
   await expect(gem.getByText("No key")).toBeVisible();
 });
+
+test("history uses measured durations, and retry only requeues a failed job once", async ({
+  page,
+}) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  await boot();
+  await page.goto(url);
+  await page.getByText("Voice & privacy").waitFor();
+  const db = new DatabaseSync(join(dir, "katha.sqlite"));
+  try {
+    db.prepare("UPDATE prefs SET writer=?").run("test-writer");
+    db.prepare(
+      "INSERT INTO jobs(id,request,writer,minutes,section,offset,status,error) VALUES(?,?,?,?,?,?,?,?)",
+    ).run(
+      "test-history",
+      "Timing fixture",
+      "test-writer",
+      3,
+      1,
+      48000,
+      "failed",
+      "Synthetic failure",
+    );
+    db.prepare("INSERT INTO parts(job,n,script,samples) VALUES(?,?,?,?)").run(
+      "test-history",
+      0,
+      "fixture",
+      720000,
+    );
+    const api = (op) =>
+      page.evaluate(async (op) => {
+        const r = await fetch("/api", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Katha": "1" },
+          body: JSON.stringify({ op, id: "test-history" }),
+        });
+        return r.ok ? r.json() : r.status;
+      }, op);
+    const row = (await api("history")).find((x) => x[0] === "test-history");
+    expect(row[9]).toEqual(30);
+    expect(await api("retry")).toEqual({});
+    db.prepare("UPDATE jobs SET status=? WHERE id=?").run(
+      "ready",
+      "test-history",
+    );
+    expect(await api("retry")).toEqual(400);
+    expect(await api("cancel")).toEqual({});
+    expect(await api("retry")).toEqual(400);
+    expect(await api("delete")).toEqual({});
+  } finally {
+    db.close();
+  }
+});

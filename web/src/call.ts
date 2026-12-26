@@ -20,6 +20,7 @@ export class Call {
   ws?: WebSocket;
   ended = false;
   muted = true;
+  captureVersion = 0;
   ready = false;
   drainTimer = 0;
   generating = false;
@@ -30,6 +31,7 @@ export class Call {
   seq = 0;
   timer = 0;
   base = 0;
+  sectionStarts = new Map<string, number>();
   cursor?: { job: string; section: number; played: number };
   constructor(
     public update: (data: Record<string, unknown>) => void,
@@ -67,7 +69,12 @@ export class Call {
           if (d.gen < this.min) return;
           this.min = d.gen + 1;
           clearTimeout(this.drainTimer);
-          this.send({ cut: true, gen: d.gen, generating: this.generating });
+          this.send({
+            cut: true,
+            gen: d.gen,
+            generating: this.generating,
+            cursor: this.cursor,
+          });
           this.update({ state: "Interrupted" });
         }
         if (d.played !== undefined) {
@@ -86,7 +93,12 @@ export class Call {
             this.cursor = { job: d.job, section: d.section, played };
             if (performance.now() - this.last > 400) {
               this.save();
-              this.update({ position: d.section * 60 + played / 24000 });
+              this.update({
+                position:
+                  (this.sectionStarts.get(d.job + "/" + d.section) ??
+                    d.section * 60) +
+                  played / 24000,
+              });
             }
           }
         }
@@ -133,7 +145,10 @@ export class Call {
     void api("audio", "", "device changed").catch(() => {});
   };
   async unmute() {
+    if (this.ended || !this.muted) return;
+    const version = ++this.captureVersion;
     await this.ctx.resume();
+    if (this.ended || version !== this.captureVersion) return;
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
@@ -142,7 +157,7 @@ export class Call {
         channelCount: 1,
       },
     });
-    if (this.ended) {
+    if (this.ended || version !== this.captureVersion) {
       stream.getTracks().forEach((t) => t.stop());
       return;
     }
@@ -153,7 +168,9 @@ export class Call {
       });
     this.source = this.ctx.createMediaStreamSource(stream);
     this.source.connect(this.node!);
-    stream.getAudioTracks()[0].onended = () => this.mute();
+    stream.getAudioTracks()[0].onended = () => {
+      if (this.stream === stream) this.mute();
+    };
     this.muted = false;
     this.node?.port.postMessage({ mute: false });
     this.send({ mute: false });
@@ -163,9 +180,12 @@ export class Call {
     });
   }
   mute() {
+    this.captureVersion++;
     this.muted = true;
     this.stream?.getTracks().forEach((t) => t.stop());
+    this.stream = undefined;
     this.source?.disconnect();
+    this.source = undefined;
     this.node?.port.postMessage({ mute: true });
     this.send({ mute: true });
     this.update({ muted: true, state: "Muted" });
@@ -177,6 +197,7 @@ export class Call {
       "katha-v1",
     ));
     ws.onmessage = (e) => {
+      if (this.ended || this.ws !== ws) return;
       const d = JSON.parse(e.data);
       if (d.error) {
         this.stop(d.error);
@@ -191,10 +212,12 @@ export class Call {
       }
       if (d.state === "Reconnecting") {
         this.seq = 0;
+        this.node?.port.postMessage({ resetSequence: true });
         this.ready = false;
         this.min = -1;
       }
       if (d.ready) {
+        this.min = -1;
         this.ready = true;
         this.send({ mute: this.muted });
         if (!this.muted) this.send({ event: "capture" });
@@ -210,6 +233,8 @@ export class Call {
           this.resume = "";
         }
       }
+      if (d.startSeconds !== undefined && d.job)
+        this.sectionStarts.set(d.job + "/" + d.startSection, d.startSeconds);
       if (d.base !== undefined) this.base = d.base;
       if (d.pcm) {
         if (d.gen < this.min || d.seq <= this.seq) return;
@@ -224,6 +249,7 @@ export class Call {
             samples,
             gen: d.gen,
             stream: true,
+            liveStory: !!d.job && !d.cached,
             section: d.section,
             job: d.job,
             base: this.base,
@@ -249,6 +275,7 @@ export class Call {
       if (this.ended) return;
       if (this.tries++ < 3 && !this.test) {
         this.seq = 0;
+        this.min = -1;
         this.node?.port.postMessage({ resetSequence: true });
         this.min = -1;
         this.update({

@@ -55,12 +55,12 @@ In Safari, open the private address, pair, use Share → Add to Home Screen, and
 
 The Rust workspace builds one server. main.rs binds and serves assets. routes.rs checks cookie, Host, Origin and a CSRF header or socket subprotocol. storage.rs owns pairing hashes, DPAPI, migrations, events and cursor operations. providers.rs handles metadata, catalog and hosted inference. protocol.rs builds the shared Gemini WebSocket messages. live.rs separates bounded media and control queues, the duplex session, tool dispatch, replay and resumption. jobs.rs owns recoverable writing and verification. research.rs pins each HTTPS destination to a public IPv4 address, blocks redirects and bounds response size. timing.rs compares transcripts, sizes upcoming sections and performs bounded waveform overlap-add off the async worker.
 
-The AudioWorklet resamples capture into 20 ms 16 kHz PCM frames, mixes one queue of 24 kHz output at the browser rate and compares input with recent speaker reference. The call controller uses device timestamps or latency estimates to checkpoint rendered segments, separate from queued audio. Quick Start streams immediately. Precise Duration withholds script playback until rendering finishes. Each mode depends on the selected model returning the required tool calls. See DEVELOPMENT_STATUS.md for current limitations.
+The AudioWorklet resamples capture into 20 ms 16 kHz PCM frames, mixes one queue of 24 kHz output at the browser rate and compares input with recent speaker reference. The call controller uses device timestamps or latency estimates to checkpoint rendered segments, separate from queued audio. Quick Start begins playback after buffering the opening. Precise Duration withholds script playback until rendering finishes. Each mode depends on the selected model returning the required tool calls. See DEVELOPMENT_STATUS.md for current limitations.
 
 
 ### Speaking over playback
 
-Keep one Katha tab on the active audio device. The microphone stays active during narration until mute or hang-up. The browser requests echo cancellation and noise suppression with automatic gain control off, then subtracts estimated speaker leakage locally. The worklet ducks the speaker after two 20 ms speech frames and clears playback after seven sustained frames. A short startup buffer smooths incoming audio. A room with strong reflections or a Bluetooth path with more than 400 ms delay may still produce echo. When switching devices, check the browser microphone selection. If the browser reports echo cancellation is unavailable, headphones will help.
+Keep one Katha tab on the active audio device. The microphone stays active during narration until mute or hang-up. The browser requests echo cancellation and noise suppression with automatic gain control off, then subtracts estimated speaker leakage locally. The worklet ducks the speaker after two 20 ms speech frames and clears playback after seven sustained frames. Live stories use a 1.65 second startup buffer. The worklet can add 45 ms to existing quiet pauses to rebuild its lead. After a sustained interruption new replies wait for about 800 ms of quiet while capture continues. A room with strong reflections or a Bluetooth path with more than 400 ms delay may still produce echo. When switching devices, check the browser microphone selection. If the browser reports echo cancellation is unavailable, headphones will help.
 
 
 ### Find stories before choosing one
@@ -91,3 +91,24 @@ try { node tests/live20.mjs } finally { Remove-Item Env:KATHA_LIVE_CHECK }
 ```
 
 Headless Chromium uses a silent virtual input and muted device output. It types the Hindi Shiva Purana request through the keyboard sheet. It asks a question after five minutes of rendered narration, or at five minutes of wall time if writing failed or stalled. It sends a resume request only when playback and an answer occurred. The test ends at 20 minutes of connected test time, even if the story is incomplete. It removes the identified sample and revokes its own browser session. Console figures distinguish received story PCM, worklet playback, conversational audio, and the latency-adjusted section cursor. They cannot verify what a person heard, acoustic echo rejection, spoken interruptions or answer accuracy. A nonzero exit indicates an error or missed story checks. Because preparation and side conversations count toward the time limit, allow a separate longer run to evaluate the full ending.
+
+
+### Interrupted narration and retry
+
+Say “थोड़ा रुको” or ask a question. To continue, say “जहाँ रुके थे वहीं से आगे सुनाओ”. The application saves the latency-adjusted playback cursor. Migration 0005 adds storage for interrupted assistant audio and the aligned output transcript prefix. The private story database removes those fields after a complete reading or story deletion. They contain no microphone samples. Replay stays with the voice model that generated the audio.
+
+With an aligned prefix, Katha replays only its unplayed samples and requests the remaining text. Word boundaries are approximate. When recovery is unavailable Katha discloses the section restart. A clearly missing ending gets one continuation attempt. An empty or implausibly short reading without a matching prefix gets one retry, then pauses if still unusable. Transcript matching cannot certify verbatim delivery or undo a mismatch already heard.
+
+When a writer stops, open History and choose **Retry writing**. The selected writer must match the job and the time limit must cover the original request. Completed sections stay saved. Cancelled jobs cannot be requeued. Retrying may use quota.
+
+### Live audio regression test
+
+Use Windows with the release server idle, both providers configured and Quick Start selected. From the project root run the following. This spends real provider quota and can take over 15 minutes. Windows test speech supplies English requests through an in-memory virtual microphone. The selected Gemini model narrates in Hindi. Browser device output is muted.
+
+```powershell
+Set-Location web
+$env:KATHA_LIVE_CHECK='yes'
+try { node tests/live15.mjs } finally { Remove-Item Env:KATHA_LIVE_CHECK }
+```
+
+The normal mode starts a new story from a spoken request. The harness measures rendered PCM, checks question timing, compares interruption and resume positions, tracks transcript checks, and fails if a recovery prompt was necessary. The prepared-script variant in TEST_REPORT.md isolates audio delivery.

@@ -96,8 +96,10 @@ function App() {
   };
   async function refresh() {
     try {
-      P(await api("state"));
-      H(await api("history"));
+      const state = await api("state");
+      const history = await api("history");
+      P(state);
+      H(history);
     } catch (e) {
       if ((e as Error).message !== "Pair this device") fail(e as Error);
       else P({ voice: voices[0] });
@@ -105,11 +107,20 @@ function App() {
       setLoading(false);
     }
   }
+  const sheetRequest = useRef(0);
   function open(title: string, op = "", id = "") {
+    const request = ++sheetRequest.current;
     L([]);
     F("");
     S(title);
-    if (op) void api(op, id).then(L).catch(fail);
+    if (op)
+      void api(op, id)
+        .then((rows) => {
+          if (request === sheetRequest.current) L(rows);
+        })
+        .catch((e) => {
+          if (request === sheetRequest.current) fail(e);
+        });
   }
   useEffect(() => {
     void refresh();
@@ -153,8 +164,10 @@ function App() {
       await api(op, id, value);
       await refresh();
       F(msg);
+      return true;
     } catch (e) {
       fail(e as Error);
+      return false;
     }
   }
   function start(id = "", test = false, mark = false) {
@@ -162,7 +175,7 @@ function App() {
       settings();
       return;
     }
-    if (call.current) return;
+    if (call.current || !online || loading || savingVoice) return;
     S("");
     D({ state: "Connecting", muted: test, job: id });
     try {
@@ -342,8 +355,12 @@ function App() {
                   <button
                     aria-label="Bookmark"
                     onClick={() =>
-                      void action("bookmark", data.job).then(() =>
-                        update({ notice: "Check History for bookmark" }),
+                      void action("bookmark", data.job).then((saved) =>
+                        update({
+                          notice: saved
+                            ? "Check History for bookmark"
+                            : "Could not save bookmark",
+                        }),
                       )
                     }
                   >
@@ -362,8 +379,16 @@ function App() {
                   onClick={() => {
                     call.current?.flush();
                     call.current?.send({ cut: true, generating: true });
-                    void action("cancel", data.job);
-                    update({ job: "" });
+                    void action("cancel", data.job).then((ok) =>
+                      update(
+                        ok
+                          ? { job: "", notice: "Story cancelled" }
+                          : {
+                              notice:
+                                "Could not cancel the story. Retry from History.",
+                            },
+                      ),
+                    );
                   }}
                 >
                   Cancel story
@@ -539,12 +564,23 @@ function App() {
         {sheet === "History" &&
           (history.length ? (
             history.map(
-              ([id, title, status, n, pos, min, error, mark, count]) => (
+              ([
+                id,
+                title,
+                status,
+                n,
+                pos,
+                min,
+                error,
+                mark,
+                count,
+                before,
+              ]) => (
                 <article key={id}>
                   <h3>{title}</h3>
                   <small>
                     {status} · {count}/{min} sections ·{" "}
-                    {clock(n * 60 + pos / 24000)} estimated {error}{" "}
+                    {clock((before ?? n * 60) + pos / 24000)} estimated {error}{" "}
                     {mark &&
                       " · Bookmark " +
                         clock(
@@ -569,7 +605,16 @@ function App() {
                     <button onClick={() => open("Sources", "sources", id)}>
                       Sources
                     </button>
-                    <button onClick={() => action("cancel", id)}>Cancel</button>
+                    {status === "failed" && (
+                      <button onClick={() => action("retry", id)}>
+                        Retry writing
+                      </button>
+                    )}
+                    {status !== "cancelled" && (
+                      <button onClick={() => action("cancel", id)}>
+                        Cancel
+                      </button>
+                    )}
                     <button
                       aria-label="Delete"
                       onClick={() => action("delete", id)}
@@ -590,7 +635,16 @@ function App() {
           <>
             <p>Full story notes may contain spoilers.</p>
             {list.map(([n, x]) => {
-              const { sources, claims } = JSON.parse(x);
+              let notes;
+              try {
+                notes = JSON.parse(x);
+              } catch {
+                return <p key={n}>Source notes unavailable</p>;
+              }
+              const sources = Array.isArray(notes?.sources)
+                ? notes.sources
+                : [];
+              const claims = notes?.claims;
               return (
                 <details key={n}>
                   <summary>Section {n + 1}</summary>

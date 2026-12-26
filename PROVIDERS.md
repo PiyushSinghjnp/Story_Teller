@@ -42,3 +42,5 @@ Generic delegate_task accepts task, web and news modes. The selected chat model 
 For structured requests to Nemotron 3.5 Super VL, Katha requests JSON object output using response_format. See [NVIDIA structured generation](https://docs.nvidia.com/nim/large-language-models/1.5.0/structured-generation.html). A live test of the selected hosted endpoint accepted this setting. The application still validates returned fields and story evidence. Natural-language answers continue to use ordinary text.
 
 The server now streams successive scripts through a nonblocking tool response using willContinue. See the Google [FunctionResponse reference](https://ai.google.dev/api/caching#FunctionResponse). The 15-passage prepared playback test used Gemini 4 Live. Both supported voice configurations passed the simulated transport check.
+
+The shared Live setup uses 850 ms silenceDurationMs with automatic activity detection. Longer gaps trade response latency for fewer premature turn endings. See [Google Live activity detection](https://ai.google.dev/api/live#AutomaticActivityDetection). The browser also holds early replies during active speech.

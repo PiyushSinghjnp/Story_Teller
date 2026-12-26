@@ -91,6 +91,7 @@ try {
         const offset = Math.max(0, start / buf.sampleRate - 0.025);
         if (index === 1) {
           m.q = now() + 25;
+          m.questionEnds = now() + Math.round((buf.duration - offset) * 1000);
           m.qCursor = [m.section, m.played];
           m.answerStart = m.other;
         }
@@ -136,6 +137,7 @@ try {
           if (d.delegated !== undefined) log("delegation", d.delegated);
           if (d.pcm) {
             if (d.job) {
+              m.lastPacket = now();
               if (!m.pcm) log("first story PCM");
               m.pcm += atob(d.pcm).length / 48000;
             } else if (!m.ack) {
@@ -189,6 +191,15 @@ try {
           m.drained = false;
           m.lastAudio = now();
           if (d.job) {
+            if (m.lastRender !== undefined && (!m.q || m.resumed)) {
+              const gap = Math.max(
+                0,
+                Math.round((d.time - m.lastRender - delta) * 1000),
+              );
+              m.maxGapMs = Math.max(m.maxGapMs ?? 0, gap);
+              if (gap > 150) log("render gap ms", gap);
+            }
+            m.lastRender = d.time;
             if (!m.sections.includes(d.section)) {
               m.sections.push(d.section);
               log("playing", d.section);
@@ -204,7 +215,10 @@ try {
             m.offset = d.played;
           } else {
             m.other += delta;
-            if (m.q && !m.resume) m.answer = now();
+            if (m.q && !m.resume) {
+              m.firstAnswer ??= now() - Math.round(delta * 1000);
+              m.answer = now();
+            }
           }
         });
         this.port.start();
@@ -303,6 +317,8 @@ try {
     } else if (
       job &&
       gap > 15500 &&
+      m.now - (m.lastPacket ?? 0) > 15500 &&
+      m.sections.length > 0 &&
       elapsed() - lastAttempt > 25 &&
       (!m.q || m.resume) &&
       row?.[8] > m.sections.length &&
@@ -321,6 +337,9 @@ try {
   if (
     !summary.resumed ||
     summary.cuts !== 1 ||
+    !summary.firstAnswer ||
+    summary.firstAnswer < summary.questionEnds ||
+    summary.maxGapMs > 150 ||
     summary.cutMs >= 200 ||
     summary.qCursor?.[0] !== summary.rCursor?.[0] ||
     Math.abs(summary.qCursor?.[1] - summary.rCursor?.[1]) > 12000 ||

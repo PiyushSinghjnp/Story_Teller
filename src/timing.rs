@@ -1,10 +1,7 @@
 pub fn matches(script: &str, spoken: &str) -> bool {
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace()
-            .map(|w| {
-                w.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
-            })
+            .map(token)
             .filter(|x| !x.is_empty())
             .collect()
     }
@@ -27,7 +24,8 @@ pub fn matches(script: &str, spoken: &str) -> bool {
 // WPM is a speaking target, not a playback speed multiplier.
 pub fn initial(language: &str, style: &str, pace: &str, minutes: i64) -> i64 {
     let base = match language {
-        "Hindi" => 118,
+        // Start below the measured Hindi rate, then use the actual generated samples.
+        "Hindi" => 170,
         "Hinglish" => 125,
         "English" => 142,
         _ => 125,
@@ -67,7 +65,7 @@ pub fn pace(minutes: i64, base: i64, prior: &[(String, i64)]) -> (i64, i64) {
         }
     }
     // Use a one-minute prior to keep a single odd rendering from destabilizing the rest.
-    let rate = ((spoken + base) * PER_MINUTE / (measured + PER_MINUTE)).clamp(80, 180);
+    let rate = ((spoken + base) * PER_MINUTE / (measured + PER_MINUTE)).clamp(80, 205);
     let remaining = (minutes - prior.len() as i64).max(1);
     let words = ((minutes * PER_MINUTE - measured) * rate / PER_MINUTE - pending) / remaining;
     (rate, words.clamp(rate * 2 / 3, rate * 4 / 3))
@@ -81,9 +79,7 @@ fn pacing_accounts_for_unrendered_sections() {
         (120, 150)
     );
     assert!(pace(20, 120, &[(text(100), 1440000)]).0 < 120);
-    assert!(
-        initial("Hindi", "Bedtime", "slow", 40) < initial("English", "Audiobook", "natural", 2)
-    );
+    assert!(initial("Hindi", "Bedtime", "slow", 40) < initial("Hindi", "Audiobook", "natural", 2));
 }
 
 // Overlap-add at locally matched waveform boundaries. Never remove the tail.
@@ -140,4 +136,62 @@ pub fn fit(bytes: Vec<u8>, ratio: f64) -> Vec<u8> {
     out.into_iter()
         .flat_map(|x| (x.round() as i16).to_le_bytes())
         .collect()
+}
+
+// Return a continuation only when the transcript ends on a matched word.
+// Resolve small punctuation/spacing differences without dropping Devanagari marks.
+fn token(word: &str) -> String {
+    word.trim_matches(|c: char| {
+        !c.is_alphanumeric() && !('\u{0900}'..='\u{097f}').contains(&c) || matches!(c, '।' | '॥')
+    })
+    .to_lowercase()
+}
+pub fn remaining(script: &str, spoken: &str) -> Option<String> {
+    let a: Vec<_> = script.split_whitespace().collect();
+    let b: Vec<_> = spoken
+        .split_whitespace()
+        .filter(|w| !token(w).is_empty())
+        .collect();
+    if b.is_empty() || b.len() > a.len() + 4 {
+        return None;
+    }
+    let start = b.len().saturating_sub(4).max(1);
+    let end = (b.len() + 4).min(a.len().saturating_sub(1));
+    let n = (start..=end)
+        .filter(|&n| token(a[n - 1]) == token(b[b.len() - 1]) && matches(&a[..n].join(" "), spoken))
+        .min_by_key(|n| n.abs_diff(b.len()))?;
+    Some(a[n..].join(" "))
+}
+#[test]
+fn hindi_progress() {
+    assert_eq!(
+        remaining("मीरा झील पर गई। फिर लौटी।", "मीरा झील पर गई").unwrap(),
+        "फिर लौटी।"
+    );
+    assert!(remaining("मीरा झील पर गई", "मीरा पहाड़").is_none());
+    assert!(remaining("मीरा झील पर गई", "मीरा झील पर गई").is_none());
+    assert!(!matches("कला", "कल"));
+}
+
+// Compensate for writers that consistently undershoot the requested word count.
+// Keep the measured narration rate separate from this text-only adjustment.
+pub fn writer_budget(target: i64, history: &[(String, i64)], base: i64) -> i64 {
+    if history.is_empty() {
+        return target;
+    }
+    let recent = history.iter().rev().take(3);
+    let mut count = 0;
+    let mut total = 0;
+    for (script, _) in recent {
+        total += script.split_whitespace().count() as i64;
+        count += 1
+    }
+    let typical = (total / count).max(1);
+    (target * base / typical).clamp(target, target * 5 / 4)
+}
+#[test]
+fn bounded_writer_budget() {
+    assert_eq!(writer_budget(160, &[], 160), 160);
+    assert_eq!(writer_budget(160, &[("short ".repeat(90), 0)], 160), 200);
+    assert_eq!(writer_budget(160, &[("long ".repeat(230), 0)], 160), 160);
 }

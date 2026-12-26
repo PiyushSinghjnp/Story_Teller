@@ -146,3 +146,29 @@ try {
 ```
 
 For an independent on-demand writing check, use node tests/live15.mjs without --prepared from web with the same opt-in. Offline verification passed cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (17 passed, four opt-in checks ignored), cargo build --release --locked and node --check tests/live15.mjs.
+
+### Duplex and writing review · 2026-12-26
+
+These results refer to different builds during the review. No final all-green paid test is claimed.
+
+The most complete on-demand test used Gemini 4 Live, the saved NVIDIA Nemotron 3.5 Super VL selection, an original Hindi story and English test speech via a virtual microphone. The speaker device was muted. It started with a new spoken request, wrote all 15 passages, continued automatically and reached the ending with no extra recovery prompts or reconnects. The overall test failed on duration, gaps and one near-empty reading.
+
+| Check | Measurement |
+|---|---|
+| First generated / first rendered story audio from connection | 27.105 / 28.567 s |
+| Call length / rendered narration | 709 s / 644.07 s of 900 s requested |
+| Mid-story interruption | One local cut, 172 ms after estimated speech onset |
+| Question end / first rendered response | 335.719 s / 336.383 s, about 664 ms after the question |
+| Reply | 4.78 s rendered. Caption checks detected Meera and lake. Semantics were not independently scored. |
+| Cursor immediately before interruption / first resume sample | Passage 8 at 294,719 / 299,150 samples, absolute difference about 185 ms at 24 kHz. The cursor was sampled before speaking. This is not a word-level accuracy guarantee. |
+| Transcript result | 14/15 matched including the resumed passage and ending. Passage 12 generated 0.9 s for 81 words. |
+| Largest measured worklet gap | 2,053 ms before the subsequent buffer fix |
+| Rendered ending | Final passage 1,208,402 of 1,208,402 samples |
+
+Earlier checks exposed an unintended harness prompt during initial buffering and a disconnect. The harness now checks the last received story packet before requesting recovery. The server was restarted without an open terminal. These results do not validate physical echo, Bluetooth, Safari or Gemini Live 1 with live quota.
+
+Later changes addressed the extra buffer delay, paused after a repeated near-empty reading, limited writing lead during active playback, and adjusted the word budget. A following run matched four consecutive passages without a reported boundary gap above 150 ms, then the writer omitted continuity metadata. Rust now constructs that record from the outline and saved assignments. After this change, a new run matched one passage before the next NVIDIA response reached its token limit. The final build retries a truncated story response once with concise instructions. No further paid runs were made. Full duration, consistent transcription, boundary timing, startup latency and successful recovery from real provider truncation remain open acceptance items.
+
+Offline verification included cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (25 passed, four opt-in tests excluded), cargo build --release --locked, npm.cmd run lint, npm.cmd run build and npm.cmd test (12 passed). Regression fixtures cover a 12.28 s interrupted prefix across restart, voice isolation, a truncated ending, an 81-word near-empty turn, repeated provider handoffs, a question with a mid-sentence pause, late microphone frames, continuity recovery and retry limits. Simulated overlap and recovery scripts exercise both model configurations. The database reports migration 5 successful.
+
+Final browser checks passed with npm.cmd run e2e (six Playwright scenarios), node tests/overlap.mjs and node tests/recovery.mjs. The restarted service returned HTTP 200 on loopback.

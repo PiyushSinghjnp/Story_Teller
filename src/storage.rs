@@ -52,6 +52,8 @@ pub async fn secret(provider: &str, change: Option<String>) -> Result<String, St
         }
         return Ok(keys.get(provider).cloned().unwrap_or_default());
     }
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SERIAL.lock().await;
     vault(format!("{provider}.dpapi"), change).await
 }
 pub async fn vault(path: String, change: Option<String>) -> Result<String, String> {

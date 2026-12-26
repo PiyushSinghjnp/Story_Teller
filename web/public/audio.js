@@ -2,6 +2,9 @@
 class Duplex extends AudioWorkletProcessor {
   constructor() {
     super();
+    this.floorFrames = 0;
+    this.pauseBudget = 0;
+    this.quietFrames = 0;
     this.gain = 1;
     this.muted = true;
     this.q = [];
@@ -31,12 +34,16 @@ class Duplex extends AudioWorkletProcessor {
       }
       if (d.mute !== undefined) {
         this.muted = d.mute;
+        this.floorFrames = 0;
         this.reset();
       }
       if (d.samples) {
         if (d.gen <= this.rejected) return;
         if (!this.q.length && d.stream)
-          this.wait = Math.ceil(sampleRate * (this.gap > 0 ? 0.075 : 0.05));
+          this.wait = Math.ceil(
+            sampleRate *
+              (d.liveStory && !this.key ? 1.65 : this.gap > 0 ? 0.075 : 0.05),
+          );
         this.gap = 0;
         if (this.size + d.samples.length > 24000 * 125) {
           this.port.postMessage({ event: "overrun" });
@@ -64,6 +71,8 @@ class Duplex extends AudioWorkletProcessor {
     this.gain = 1;
     this.wait = 0;
     this.gap = 0;
+    this.pauseBudget = 0;
+    this.quietFrames = 0;
     this.active = false;
     this.key = "";
     this.near = 0;
@@ -185,10 +194,22 @@ class Duplex extends AudioWorkletProcessor {
     this.near = speech
       ? Math.min(9, this.near + 1)
       : Math.max(0, this.near - 2);
-    if (this.key && this.near >= 7 && (this.size > 0 || this.gap > 0)) {
+    // Once the listener has taken the floor, keep new output queued through
+    // clause pauses. Keep transmitting each input frame exactly once.
+    if (this.floorFrames > 0)
+      this.floorFrames = speech ? 40 : this.floorFrames - 1;
+    else if ((!this.key || (!this.size && !this.gap)) && this.near >= 5)
+      this.floorFrames = 40;
+    if (
+      !this.floorFrames &&
+      this.key &&
+      this.near >= 7 &&
+      (this.size > 0 || this.gap > 0)
+    ) {
       const gen = this.gen;
       this.report();
       this.rejected = gen;
+      this.floorFrames = 40;
       this.clear();
       this.port.postMessage({ cut: true, gen });
     }
@@ -216,7 +237,8 @@ class Duplex extends AudioWorkletProcessor {
     for (let j = 0; j < out.length; j++) {
       let y = 0;
       if (this.gap > 0) this.gap--;
-      if (this.wait > 0) this.wait--;
+      if (this.wait > 0 || this.floorFrames > 0)
+        this.wait = Math.max(0, this.wait - 1);
       else if (this.q.length) {
         const p = this.q[0],
           key = p.gen + "/" + p.job + "/" + p.section;
@@ -238,6 +260,21 @@ class Duplex extends AudioWorkletProcessor {
         this.pos += step;
         this.played += step;
         this.size -= step;
+        // Build a small lead for the next provider turn without changing pitch.
+        // Extend only existing quiet pauses, never stretch voiced samples.
+        if (p.liveStory && this.size < 45600) {
+          this.quietFrames = Math.abs(y) < 0.007 ? this.quietFrames + 1 : 0;
+          this.pauseBudget = Math.min(this.pauseBudget + 1, sampleRate);
+          if (
+            this.quietFrames >= sampleRate * 0.012 &&
+            Math.abs(y) < 0.0015 &&
+            this.pauseBudget >= sampleRate * 0.65
+          ) {
+            this.wait = Math.round(sampleRate * 0.045);
+            this.pauseBudget = 0;
+            this.quietFrames = 0;
+          }
+        }
         this.active = true;
         if (this.pos >= p.samples.length) {
           this.pos -= p.samples.length;

@@ -183,6 +183,87 @@ test("a late packet cannot restart interrupted playback", () => {
   assert.ok(events.some((x) => x.cut));
   send(packet);
   assert.ok(run(40).every((v) => v === 0));
+  assert.ok(run(900).every((v) => v === 0));
   send({ ...packet, gen: 32, job: "" });
   assert.ok(run(40).some((v) => v !== 0));
+});
+
+test("an early reply stays silent through a clause pause and second phrase", () => {
+  const { send, run, events } = device();
+  const speech = (i) => 0.11 * Math.sin(i * 0.071);
+  send({
+    samples: new Int16Array(96000).fill(1100),
+    gen: 1,
+    job: "a",
+    section: 0,
+  });
+  run(200);
+  run(220, speech);
+  assert.equal(events.filter((x) => x.cut).length, 1);
+  send({ flush: true });
+  send({ samples: new Int16Array(24000).fill(1000), gen: 2 });
+  assert.ok(run(540).every((v) => v === 0));
+  assert.ok(run(320, speech).every((v) => v === 0));
+  assert.ok(run(650).every((v) => v === 0));
+  assert.ok(run(350).some((v) => v > 0));
+  assert.equal(events.filter((x) => x.cut).length, 1);
+});
+test("live lead covers a 1100ms provider handoff without skipping input or samples", () => {
+  const { send, run, events } = device(24000);
+  const packet = (n, len) =>
+    send({
+      gen: n,
+      section: n,
+      job: "j",
+      liveStory: true,
+      stream: true,
+      samples: new Int16Array(len).fill(2000),
+    });
+  packet(1, 48000);
+  run(2000);
+  const a = run(1100);
+  packet(2, 24000);
+  const b = run(600);
+  assert.ok(a.every((x) => x > 0) && b.every((x) => x > 0));
+  assert.ok(events.some((x) => x.section === 1 && x.played === 48000));
+  assert.equal(events.filter((x) => x.mic).length, 185);
+});
+
+test("a small underrun does not reapply the entire startup delay", () => {
+  const { run, send } = device(24000);
+  const push = (gen) =>
+    send({
+      samples: new Int16Array(24000).fill(1100),
+      gen,
+      job: "story",
+      section: gen,
+      stream: true,
+      liveStory: true,
+    });
+  push(1);
+  run(3100);
+  push(2);
+  assert.ok(run(140).some((v) => v > 0));
+});
+test("quiet breathing spaces replenish the lead across four provider boundaries", () => {
+  const { run, send, node, events } = device(24000);
+  for (let section = 0; section < 5; section++) {
+    for (let n = 0; n < 20; n++) {
+      const samples = new Int16Array(24000).fill(2200);
+      samples.fill(0, 21600);
+      send({
+        samples,
+        gen: section,
+        job: "story",
+        section,
+        stream: true,
+        liveStory: true,
+      });
+      run(1000);
+    }
+    run(850);
+    assert.ok(node.size > 0);
+  }
+  assert.ok(!events.some((e) => e.drained));
+  assert.equal(events.filter((e) => e.mic).length, 5212);
 });
