@@ -229,6 +229,23 @@ test("live lead covers a 1100ms provider handoff without skipping input or sampl
   assert.equal(events.filter((x) => x.mic).length, 185);
 });
 
+test("a flush reports the played generation and offset before clearing audio", () => {
+  const { run, send, events } = device(24000);
+  send({
+    gen: 7,
+    job: "j",
+    section: 4,
+    base: 720000,
+    samples: new Int16Array(24000).fill(1000),
+  });
+  run(50);
+  send({ flush: true });
+  const at = events.filter((e) => e.played !== undefined).at(-1);
+  assert.equal(at.gen, 7);
+  assert.equal(at.base, 720000);
+  assert.equal(at.played, 721200);
+  assert.ok(run(100).every((x) => x === 0));
+});
 test("a drained acknowledgement still primes narration against late packets", () => {
   const { run, send, events } = device(24000);
   send({

@@ -73,3 +73,11 @@ The server now stores a typed brief, optional private document and assistant ali
 Current questions use bounded, observed script prefixes and earlier completed claims. A timing estimate can undercount recent words. Reconnecting to a resumable session preserves the original pending tool. A disconnected client can request its most recent active replay again. Fresh sessions cannot manufacture pending provider calls. Relative seek uses measured audio lengths where known and nominal lengths for future sections. If the saved prefix and script cannot be aligned, exact recovery cannot be promised.
 
 Review TEST_REPORT.md for the live attempts and unresolved long-form issues. Browser audio timing is an estimate. Physical room echo, external devices and iPhone behavior still require device testing.
+
+## Narration recovery after the ten-minute failure
+
+Rust now splits scripts on word and sentence boundaries in src/delivery.rs. A provider turn is a bounded portion of a section. SQLite stores the actual remaining words in migration 0007. Server and browser use 24 kHz section offsets. Normal cursor writes only move forward, while a deliberate seek or bookmark permits repositioning. Playback reports remain estimates of device output. Speech alignment depends on the timing and accuracy of Gemini output transcription.
+
+The server checks the incoming transcript before releasing a passage and as it continues. When it detects a jump, it withholds unsent audio and requests the remaining text. It cannot undo audio already heard. A silent delivery gets bounded retries on the current streaming function. After unrelated output the controller can ask for a fresh next_section tool, retaining the original call until a replacement is received. A resumable provider connection may be restored after repeated failure. Persistent failure pauses with a notice. The app never substitutes another voice.
+
+An explicit story-context question can use the parked streaming function to deliver the selected NVIDIA writer's answer. Context includes the heard opening and up to five recent heard sections. Ambiguous requests still depend on Gemini tool selection. The microphone route depends on receiving a completed input transcript or a provider tool call. No physical-device guarantees are implied.

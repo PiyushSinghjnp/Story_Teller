@@ -1,6 +1,366 @@
 use super::*;
 use tokio::io::DuplexStream;
 use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+async fn delivery_db() -> SqlitePool {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query("INSERT INTO jobs(id,minutes,status) VALUES('probe',10,'ready')")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO parts(job,n,script) VALUES ('probe',0,'opening'),('probe',1,'closing')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    db
+}
+#[tokio::test]
+async fn cursor_regression_requires_explicit_seek() {
+    let db = delivery_db().await;
+    let mut s = Story {
+        id: "probe".into(),
+        ..Default::default()
+    };
+    for (n, off) in [(1, 257281), (1, 168892), (0, 300000)] {
+        s.record_played(&db, n, off).await.unwrap();
+    }
+    let read = || sqlx::query_as::<_, (i64, i64)>("SELECT section,offset FROM jobs").fetch_one(&db);
+    assert_eq!(read().await.unwrap(), (1, 257281));
+    s.reposition = true;
+    s.record_played(&db, 0, 5000).await.unwrap();
+    s.record_played(&db, 0, 4000).await.unwrap();
+    assert_eq!(read().await.unwrap(), (0, 5000));
+}
+#[tokio::test]
+async fn rejected_audio_is_inaudible_and_recovery_preserves_every_word() {
+    let db = delivery_db().await;
+    let (out, mut rx) = mpsc::channel(128);
+    let script = (0..131)
+        .map(|n| format!("शब्द{n}।"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut s = Story {
+        id: "probe".into(),
+        model: ONE.into(),
+        waiting: Some(json!({"id":"real"})),
+        ..Default::default()
+    };
+    let mut delivered = vec![];
+    for step in 0..6 {
+        s.script = script.clone();
+        let payload = s.prepare_reading();
+        s.sent_at = None;
+        let read = payload["script"].as_str().unwrap();
+        assert!(read.split_whitespace().count() <= 92);
+        let base = s.pcm.len();
+        if step == 1 {
+            s.words
+                .push_str("This is a completely unrelated acknowledgement.");
+            s.pcm.extend([255; 200]);
+        } else {
+            delivered.push(read.to_owned());
+            s.words.push_str(read);
+            s.pcm.extend([5; 200]);
+        }
+        s.release(&out, 0).unwrap();
+        s.finish(&db, &out).await.unwrap();
+        if step == 1 {
+            assert_eq!(s.pcm.len(), base);
+            assert_eq!(s.retry, 1);
+        }
+        while let Ok(B::Text(x)) = rx.try_recv() {
+            let packet: Value = serde_json::from_str(&x).unwrap();
+            if let Some(b) = packet["pcm"].as_str() {
+                assert_ne!(step, 1);
+                assert_eq!(packet["base"], base / 2);
+                assert_eq!(B64.decode(b).unwrap(), vec![5; 200]);
+            }
+        }
+        if s.n == 1 {
+            break;
+        }
+    }
+    assert_eq!(delivered.join(" "), script);
+    assert_eq!(s.n, 1);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT verified FROM parts WHERE n=0")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    );
+}
+#[test]
+fn distinguish_story_questions_from_navigation() {
+    assert!(story_question("थोड़ा रुको, शुरुआत में उसे क्या मिला था?"));
+    assert!(story_question("Who was the character at the beginning?"));
+    for command in [
+        "resume the story",
+        "कहानी में दो मिनट पीछे जाओ",
+        "web search for a character",
+        "थोड़ा रुको",
+    ] {
+        assert!(!story_question(command))
+    }
+}
+#[tokio::test]
+async fn question_reuses_real_stream_and_preserves_heard_opening() {
+    let db = delivery_db().await;
+    for n in 0..8 {
+        sqlx::query("INSERT OR REPLACE INTO parts(job,n,script,heard,samples,verified) VALUES('probe',?,?,24000,24000,1)").bind(n).bind(format!("text {n}")).execute(&db).await.unwrap();
+    }
+    let app = App {
+        db,
+        c: reqwest::Client::new(),
+        pair: Default::default(),
+        remote: String::new(),
+        call: Arc::new(tokio::sync::Semaphore::new(1)),
+    };
+    let heard = checkpoint::heard(&app.db, "probe", 6).await.unwrap();
+    assert_eq!(heard[0]["spoken"], "text 0");
+    assert!(!heard.to_string().contains("text 7"));
+    let stream = json!({"id":"parked","name":"resume_story"});
+    let request = json!({"name":"source_question","args":{"question":"What happened at the beginning?"},"heard":heard});
+    let job = Lookup::side_question(&stream, &request, &app, "test");
+    let msg = job.answer(json!({"answer":"test result"}));
+    let data: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    let f = &data["toolResponse"]["functionResponses"][0];
+    assert_eq!(f["id"], "parked");
+    assert_eq!(f["name"], "resume_story");
+    assert_eq!(f["willContinue"], true);
+    assert_eq!(f["response"]["sideAnswer"]["answer"], "test result");
+}
+#[tokio::test]
+async fn exact_suffix_survives_process_restart_despite_asr_noise() {
+    let db = delivery_db().await;
+    let text = "one two three four five six seven eight nine";
+    sqlx::query("UPDATE parts SET script=? WHERE n=0")
+        .bind(text)
+        .execute(&db)
+        .await
+        .unwrap();
+    let s = Story {
+        id: "probe".into(),
+        model: ONE.into(),
+        script: text.into(),
+        pcm: vec![8; 24000],
+        words: "one two unknown".into(),
+        suffix: Some("four five six seven eight nine".into()),
+        ..Default::default()
+    };
+    s.checkpoint(&db).await.unwrap();
+    let mut fresh = Story {
+        id: "probe".into(),
+        model: ONE.into(),
+        ..Default::default()
+    };
+    let (out, _rx) = mpsc::channel(8);
+    assert!(fresh.restore_prefix(&db, &out, 9000).await.unwrap());
+    assert_eq!(fresh.suffix, s.suffix);
+    assert_eq!(fresh.pcm.len(), 24000);
+}
+#[tokio::test]
+async fn divergent_audio_never_crosses_a_validated_prefix() {
+    let db = delivery_db().await;
+    let (out, mut rx) = mpsc::channel(32);
+    let mut s = Story {
+        id: "probe".into(),
+        model: ONE.into(),
+        script: "this is the opening passage and here comes the next scene".into(),
+        waiting: Some(json!({"id":"real"})),
+        ..Default::default()
+    };
+    s.prepare_reading();
+    s.sent_at = None;
+    s.words = "this is the opening passage".into();
+    s.pcm = vec![5; 8000];
+    s.release(&out, 0).unwrap();
+    assert!(rx.try_recv().unwrap().to_text().unwrap().contains("pcm"));
+    s.words
+        .push_str(" entirely different characters now appeared far away");
+    s.pcm.extend([7; 9000]);
+    s.release(&out, 1).unwrap();
+    assert!(rx.try_recv().is_err());
+    s.finish(&db, &out).await.unwrap();
+    assert_eq!(s.suffix.as_deref(), Some("and here comes the next scene"));
+    assert_eq!(s.pcm, vec![5; 8000]);
+    assert_eq!(s.n, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT length(prefix_pcm) FROM parts WHERE n=0")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        8000
+    );
+}
+#[tokio::test]
+async fn silence_reenters_resumable_session_only_once() {
+    let d = delivery_db().await;
+    let (out, _) = mpsc::channel(4);
+    let (tx, _) = mpsc::channel(4);
+    let mut s = Story {
+        id: "probe".into(),
+        model: ONE.into(),
+        waiting: Some(json!({"id":"real"})),
+        can_resume: true,
+        ..Default::default()
+    };
+    for i in 0..3 {
+        s.script = "first passage for the listener".into();
+        let reading = s.prepare_reading();
+        assert_eq!(reading["retryReading"], i > 0);
+        s.sent_at = Some(Instant::now() - Duration::from_secs(5));
+        assert_eq!(s.check_delivery(&d, &out, &tx).await.is_err(), i == 2);
+    }
+    s.prepare_reconnect(true);
+    assert!(s.reconnect_tried && s.waiting.is_some());
+}
+#[test]
+fn one_answer_per_question_even_with_new_function_ids() {
+    let mut gate = AnswerTurn::default();
+    let first = json!({"id":"first","args":{"request":"Who was there?"}});
+    let duplicate = json!({"id":"other","args":{"question":" who   was there "}});
+    assert!(gate.delegate(&first));
+    assert!(!gate.delegate(&duplicate));
+    gate.expect_reply();
+    gate.complete(); // tool-only turn, no answer yet
+    assert!(!gate.answered);
+    gate.speaking = true;
+    gate.complete();
+    assert!(gate.answered);
+    assert!(!gate.delegate(&first));
+    gate.new_input();
+    assert!(gate.delegate(&first));
+}
+#[test]
+fn align_partial_tail_and_refuse_ambiguous_repeats() {
+    assert_eq!(
+        timing::continuation(
+            "One day they walked into the forest together",
+            "Won day they walked into the for"
+        )
+        .as_deref(),
+        Some("forest together")
+    );
+    assert!(
+        timing::continuation(
+            "then they came home then they came home again",
+            "wrong then they came home"
+        )
+        .is_none()
+    );
+}
+#[tokio::test]
+async fn long_prefix_pause_twice_resumes_exact_samples() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    sqlx::query(
+        "INSERT INTO jobs(id,minutes,status,section,offset) VALUES('long',2,'ready',1,24000)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO parts(job,n,script) VALUES('long',1,'one two three four five six')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (out, mut rx) = mpsc::channel(128);
+    let mut s = Story {
+        id: "long".into(),
+        model: FOUR.into(),
+        n: 1,
+        script: "one two three four five six".into(),
+        words: "one two three four".into(),
+        pcm: (0..240000u32)
+            .flat_map(|n| (n as u16).to_le_bytes())
+            .collect(),
+        ..Default::default()
+    };
+    s.checkpoint(&db).await.unwrap();
+    for off in [24000, 48000] {
+        cursor(&db, "long", 1, off).await.unwrap();
+        s.tool(&json!({"name":"pause_story"}), &db, &out, "call")
+            .await
+            .unwrap();
+        s.tool(
+            &json!({"name":"resume_story","id":"real"}),
+            &db,
+            &out,
+            "call",
+        )
+        .await
+        .unwrap();
+        assert!(!s.accept_cursor(&json!({"gen":0})));
+        assert_eq!(s.replay.as_ref().unwrap().offset, off as usize);
+        assert_eq!(s.suffix.as_deref(), Some("five six"));
+        let mut next = off as usize;
+        while s.replay.is_some() {
+            s.replay.as_mut().unwrap().due = None;
+            s.pump(&db, &out).await.unwrap();
+            while let Ok(B::Text(frame)) = rx.try_recv() {
+                let v: Value = serde_json::from_str(&frame).unwrap();
+                if let Some(data) = v["pcm"].as_str() {
+                    let bytes = B64.decode(data).unwrap();
+                    assert_eq!(bytes, s.pcm[next * 2..next * 2 + bytes.len()]);
+                    next += bytes.len() / 2;
+                }
+            }
+            if off == 24000 && next >= 48000 {
+                break;
+            }
+        }
+        if off == 48000 {
+            assert_eq!(next, 240000);
+            assert_eq!(s.n, 1);
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT offset FROM jobs")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            off
+        );
+    }
+}
+#[tokio::test]
+async fn late_ack_cannot_restart_script_and_stream_stall_is_bounded() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&db).await.unwrap();
+    let (out, mut rx) = mpsc::channel(6);
+    let (tx, _) = mpsc::channel(2);
+    let mut s = Story {
+        script: "opening passage".into(),
+        sent_at: Some(Instant::now()),
+        waiting: Some(json!({"id":"real"})),
+        ..Default::default()
+    };
+    s.finish(&db, &out).await.unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(s.retry, 0);
+    assert_eq!(s.script, "opening passage");
+    s.sent_at = None;
+    s.last_audio = Some(Instant::now() - Duration::from_secs(11));
+    assert_eq!(
+        s.check_delivery(&db, &out, &tx)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Disconnected"
+    );
+}
 #[test]
 fn only_explicit_resume() {
     for s in [
@@ -49,6 +409,9 @@ async fn silent_delivery_is_bounded() {
     assert_eq!(s.suffix.as_deref(), Some("b c"));
     assert_eq!(s.pcm.len(), 40);
     s.sent_at = Some(Instant::now() - Duration::from_secs(7));
+    s.check_delivery(&d, &out, &tx).await.unwrap();
+    assert!(s.delivery_retry && !s.interrupted);
+    s.sent_at = Some(Instant::now() - Duration::from_secs(5));
     s.check_delivery(&d, &out, &tx).await.unwrap();
     assert!(s.interrupted && s.waiting.is_none() && s.parked.is_some());
     assert_eq!(s.n, 3);
@@ -145,6 +508,29 @@ async fn case(model: &'static str, request: &str) {
     let answer = receive(&mut peer).await;
     assert_eq!(answer["toolResponse"]["functionResponses"][0]["id"], "task");
     assert!(answer["toolResponse"]["functionResponses"][0]["response"]["error"].is_string());
+    // The provider can emit a fresh call ID or a second spoken turn for
+    // the same result. Neither is a new listener request.
+    peer.send(wire(json!({"toolCall":{"functionCalls":[{"id":"duplicate","name":"delegate_task","args":{"mode":"unsupported","request":"test?"}}]}}))).await.unwrap();
+    assert_eq!(
+        receive(&mut peer).await["toolResponse"]["functionResponses"][0]["scheduling"],
+        "SILENT"
+    );
+    for _ in 0..2 {
+        peer.send(wire(json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"AQIDBA=="}}]},"turnComplete":true}}))).await.unwrap();
+    }
+    let (mut spoken, mut ends) = (0, 0);
+    while ends < 2 {
+        let message = rx.recv().await.unwrap();
+        let v: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        spoken += usize::from(v.get("pcm").is_some());
+        ends += usize::from(v["turnEnd"] == true);
+    }
+    assert_eq!(spoken, 1);
+    peer.send(wire(
+        json!({"serverContent":{"inputTranscription":{"text":request}}}),
+    ))
+    .await
+    .unwrap();
     let f = json!({"id":"start","name":"start_story","args":{"request":request,"fiction":false,"minutes":20}});
     peer.send(wire(json!({"toolCall":{"functionCalls":[f.clone(),f]}})))
         .await

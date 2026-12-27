@@ -251,6 +251,13 @@ pub async fn run(
         limits: Limits::configured(),
         ..Default::default()
     };
+    if mode == "scene" {
+        session.limits.steps = session.limits.steps.min(5);
+        session.limits.searches = 1;
+        session.limits.pages = session.limits.pages.min(4);
+        session.limits.seconds = session.limits.seconds.min(30);
+        session.limits.retries = 0;
+    }
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
     let deadline = Instant::now() + Duration::from_secs(session.limits.seconds as u64);
     let news = mode == "news";

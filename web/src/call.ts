@@ -24,6 +24,7 @@ export class Call {
   ready = false;
   drainTimer = 0;
   generating = false;
+  preparing = false;
   renderingStory = false;
   first = true;
   tries = 0;
@@ -33,7 +34,7 @@ export class Call {
   timer = 0;
   base = 0;
   sectionStarts = new Map<string, number>();
-  cursor?: { job: string; section: number; played: number };
+  cursor?: { job: string; section: number; played: number; gen: number };
   constructor(
     public update: (data: Record<string, unknown>) => void,
     public resume = "",
@@ -86,15 +87,31 @@ export class Call {
           const stamp = this.ctx.getOutputTimestamp?.().contextTime;
           const delayed =
             stamp && stamp > 0 ? Math.max(0, d.time - stamp) : latency;
-          const played = Math.max(0, Math.floor(d.played - delayed * 24000));
+          const prior = this.cursor;
+          const same =
+            prior &&
+            prior.job === d.job &&
+            prior.section === d.section &&
+            prior.gen === d.gen;
+          const played = Math.max(
+            d.base ?? 0,
+            same ? prior.played : 0,
+            Math.floor(d.played - delayed * 24000),
+          );
           if (this.first && played > 0) {
             this.first = false;
             this.send({ event: "first played" });
           }
           this.renderingStory = !!d.job;
           if (d.job) {
-            this.cursor = { job: d.job, section: d.section, played };
-            if (performance.now() - this.last > 400) {
+            if (prior && d.gen < prior.gen) return;
+            this.cursor = {
+              job: d.job,
+              section: d.section,
+              played,
+              gen: d.gen,
+            };
+            if (!same || performance.now() - this.last > 250) {
               this.save();
               this.update({
                 position:
@@ -112,7 +129,13 @@ export class Call {
             this.save();
             this.renderingStory = false;
             if (this.generating) this.send({ event: "underrun" });
-            this.update({ state: this.muted ? "Muted" : "Listening" });
+            this.update({
+              state: this.preparing
+                ? "Preparing"
+                : this.muted
+                  ? "Muted"
+                  : "Listening",
+            });
             if (this.test && !this.generating) this.stop("Voice sample ended");
           }, 100);
         }
@@ -208,6 +231,10 @@ export class Call {
         return;
       }
       if (d.flush && d.gen !== undefined && d.gen < this.min) return;
+      if (d.preparing !== undefined) {
+        this.preparing = d.preparing;
+        if (d.preparing && !this.renderingStory) d.state = "Preparing";
+      }
       if (d.flush) {
         if (d.working === false && d.notice === undefined) d.notice = "";
         this.base = 0;
@@ -245,6 +272,10 @@ export class Call {
         clearTimeout(this.drainTimer);
         this.seq = d.seq;
         this.generating = true;
+        if (d.job && this.preparing) {
+          this.preparing = false;
+          this.update({ notice: "" });
+        }
         const samples = new Int16Array(
           Uint8Array.from(atob(d.pcm), (x) => x.charCodeAt(0)).buffer,
         );
@@ -283,6 +314,7 @@ export class Call {
       if (this.ended) return;
       if (this.tries++ < 3 && !this.test) {
         this.seq = 0;
+        this.cursor = undefined;
         this.min = -1;
         this.node?.port.postMessage({ resetSequence: true });
         this.min = -1;
@@ -306,6 +338,7 @@ export class Call {
     this.save();
     this.node?.port.postMessage({ flush: true });
     this.generating = false;
+    this.preparing = false;
     this.renderingStory = false;
     signal.level = 0;
   }

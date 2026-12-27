@@ -24,7 +24,10 @@ class Duplex extends AudioWorkletProcessor {
     this.reset();
     this.port.onmessage = ({ data: d }) => {
       if (d.resetSequence) this.rejected = -1;
-      if (d.flush) this.clear();
+      if (d.flush) {
+        this.report();
+        this.clear();
+      }
       if (d.route) {
         this.ref.fill(0);
         this.low.fill(0);
@@ -247,6 +250,8 @@ class Duplex extends AudioWorkletProcessor {
     if (this.key)
       this.port.postMessage({
         played: this.played,
+        gen: this.gen,
+        base: this.base,
         job: this.job,
         section: this.section,
         time: currentTime,
@@ -257,6 +262,12 @@ class Duplex extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const input = inputs[0][0],
       out = outputs[0][0];
+    // A suspended microphone route must not freeze queued output indefinitely.
+    if (!input && this.floorFrames > 0)
+      this.floorFrames = Math.max(
+        0,
+        this.floorFrames - out.length / (sampleRate * 0.02),
+      );
     let peak = 0;
     for (let j = 0; j < out.length; j++) {
       let y = 0;
@@ -273,7 +284,8 @@ class Duplex extends AudioWorkletProcessor {
           this.stream = p.stream;
           this.job = p.job;
           this.section = p.section;
-          this.played = p.base || 0;
+          this.base = p.base || 0;
+          this.played = this.base;
         }
         const i = Math.floor(this.pos),
           a = p.samples[i],

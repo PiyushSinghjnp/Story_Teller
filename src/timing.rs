@@ -204,6 +204,44 @@ fn transcription_alignment() {
         &format!("{prefix}grey bird")
     ));
 }
+// Transcript fragments can end inside the next word. Accept a unique
+// multi-word anchor after a minor transcription difference. Never locate a
+// repeated line by its last word alone.
+pub fn continuation(script: &str, spoken: &str) -> Option<String> {
+    if matches(script, spoken) {
+        return Some(String::new());
+    }
+    if let Some(rest) = remaining(script, spoken) {
+        return Some(rest);
+    }
+    let raw: Vec<_> = script.split_whitespace().collect();
+    let a: Vec<_> = raw.iter().map(|x| token(x)).collect();
+    let b: Vec<_> = spoken
+        .split_whitespace()
+        .map(token)
+        .filter(|x| !x.is_empty())
+        .collect();
+    for drop_last in 0..=1 {
+        let n = b.len().saturating_sub(drop_last);
+        if n < 4 {
+            continue;
+        }
+        let mut hits = a
+            .windows(4)
+            .enumerate()
+            .filter(|(i, w)| (*i + 4).abs_diff(n) <= 4 && *w == &b[n - 4..n]);
+        if let Some((i, _)) = hits.next()
+            && hits.next().is_none()
+        {
+            let end = i + 4;
+            if drop_last == 1 && !a.get(end).is_some_and(|w| w.starts_with(&b[n])) {
+                continue;
+            }
+            return Some(raw[end..].join(" "));
+        }
+    }
+    None
+}
 pub fn remaining(script: &str, spoken: &str) -> Option<String> {
     let a: Vec<_> = script.split_whitespace().collect();
     let b: Vec<_> = spoken

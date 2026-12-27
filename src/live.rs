@@ -11,6 +11,8 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[path = "delivery.rs"]
+mod delivery;
 type Out = mpsc::Sender<B>;
 fn send(tx: &Out, v: Value) -> anyhow::Result<()> {
     tx.try_send(B::Text(v.to_string().into()))
@@ -77,6 +79,7 @@ pub async fn run(a: App, t: String, socket: WebSocket) {
         && !k.is_empty()
     {
         loop {
+            let previous = (story.id.clone(), story.n);
             let result = connect(
                 &a,
                 &t,
@@ -94,6 +97,11 @@ pub async fn run(a: App, t: String, socket: WebSocket) {
             match result {
                 Ok(()) => break None,
                 Err(e) => {
+                    // Bound consecutive failures without using up the
+                    // reconnect budget of an entire multi-hour story.
+                    if story.id == previous.0 && story.n > previous.1 {
+                        attempt = 0;
+                    }
                     let reason = e.to_string();
                     if !matches!(reason.as_str(), "Disconnected" | "GoAway" | "Network")
                         || attempt >= 3
@@ -170,7 +178,20 @@ struct Story {
     waiting: Option<Value>,
     parked: Option<Value>,
     sent_at: Option<Instant>,
+    last_audio: Option<Instant>,
+    waiting_since: Option<Instant>,
+    cursor_floor: u64,
+    // A near-complete unverified turn may still be playing on the listener's
+    // device. Retain only this call's most recent such section for continuity.
+    recent: Option<(String, i64, Vec<u8>)>,
     delivery_retry: bool,
+    reading: Option<delivery::Reading>,
+    silence_count: u8,
+    reconnect_tried: bool,
+    can_resume: bool,
+    refresh_tool: bool,
+    refresh_deadline: Option<Instant>,
+    reposition: bool,
     script: String,
     pcm: Vec<u8>,
     words: String,
@@ -183,7 +204,7 @@ struct Story {
     recover: bool,
     seen: std::collections::HashSet<String>,
     seq: u64,
-    done: bool,
+    wait_notified: bool,
 }
 fn seek_position(lengths: &[i64], section: i64, offset: i64, delta: i64) -> (i64, i64) {
     let mut at = lengths.iter().take(section.max(0) as usize).sum::<i64>()
@@ -240,6 +261,10 @@ impl Story {
             return Ok(());
         }
         if self.replay(d, out, n, off, false).await? {
+            if self.replay.is_none() {
+                self.interrupted = true;
+                self.parked = self.waiting.take();
+            }
             return Ok(());
         }
         if self.waiting.is_none() || off > 0 {
@@ -260,16 +285,46 @@ impl Story {
         out: &Out,
         priority: &mpsc::Sender<Message>,
     ) -> anyhow::Result<()> {
+        if self.can_resume
+            && !self.reconnect_tried
+            && !self.interrupted
+            && !self.precise
+            && self.wrong_opening()
+        {
+            self.reconnect_tried = true;
+            self.rollback_pending();
+            self.script.clear();
+            event(d, "story", "early rejected reading", &self.model, &self.id).await;
+            anyhow::bail!("Disconnected")
+        }
+        if self
+            .last_audio
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
+            && !self.script.is_empty()
+            && !self.interrupted
+        {
+            event(d, "story", "stalled stream", &self.model, &self.id).await;
+            // Reconnect through the resumable session so late packets from
+            // the stalled turn cannot be mixed with the continuation.
+            anyhow::bail!("Disconnected")
+        }
         if self.interrupted
             || self.waiting.is_none()
-            || !self
-                .sent_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_secs(6))
+            || !self.sent_at.is_some_and(|at| {
+                at.elapsed() >= Duration::from_millis(if self.delivery_retry { 4000 } else { 2000 })
+            })
         {
             return Ok(());
         }
         self.sent_at = None;
-        if self.delivery_retry {
+        self.rollback_pending();
+        self.silence_count += 1;
+        if self.silence_count >= 3 {
+            if self.can_resume && !self.reconnect_tried {
+                self.reconnect_tried = true;
+                event(d, "story", "recover silent stream", &self.model, &self.id).await;
+                anyhow::bail!("Disconnected")
+            }
             self.checkpoint(d).await?;
             self.take_floor(priority)?;
             self.invalidate();
@@ -310,6 +365,12 @@ impl Story {
     }
     fn invalidate(&mut self) {
         self.sent_at = None;
+        self.last_audio = None;
+        self.reading = None;
+        self.refresh_tool = false;
+        self.refresh_deadline = None;
+        self.silence_count = 0;
+        self.waiting_since = None;
         self.delivery_retry = false;
         self.replay = None;
         self.playing_story = false;
@@ -321,12 +382,28 @@ impl Story {
         self.marks.clear();
         self.suffix = None;
         self.waiting = None;
-        self.done = false
+        self.wait_notified = false
     }
     async fn finish(&mut self, d: &SqlitePool, out: &Out) -> anyhow::Result<()> {
+        // A prior acknowledgement can finish after the next script was sent.
+        // It doesn't complete that script. Leave its delivery timer running.
+        if self.sent_at.is_some() && !self.script.is_empty() {
+            return Ok(());
+        }
         self.sent_at = None;
+        self.last_audio = None;
         self.delivery_retry = false;
-        if self.waiting.is_some() && !self.script.is_empty() && !self.discard && !self.interrupted {
+        self.silence_count = 0;
+        let managed = self.reading.is_some();
+        if self.advance_reading(d, out).await? {
+            return Ok(());
+        }
+        if !managed
+            && self.waiting.is_some()
+            && !self.script.is_empty()
+            && !self.discard
+            && !self.interrupted
+        {
             let count = self.script.split_whitespace().count();
             // Even at 480 wpm this cannot be a full reading. A model can close a
             // turn after a short acknowledgement or return no audio at all.
@@ -406,9 +483,15 @@ impl Story {
                 return Ok(());
             }
             self.retry = 0;
-            sqlx::query("UPDATE parts SET samples=?,pcm=?,verified=?,voice=?,alignment=?,prefix_pcm=NULL,prefix_voice=NULL,prefix_words=NULL WHERE job=? AND n=?")
+            let saved = if ok || self.precise {
+                Some(pcm)
+            } else {
+                self.recent = Some((self.id.clone(), self.n, pcm));
+                None
+            };
+            sqlx::query("UPDATE parts SET samples=?,pcm=?,verified=?,voice=?,alignment=?,prefix_pcm=NULL,prefix_voice=NULL,prefix_words=NULL,prefix_rest=NULL WHERE job=? AND n=?")
                 .bind(len as i64)
-                .bind((ok || self.precise).then_some(pcm))
+                .bind(saved)
                 .bind(ok)
                 .bind(&self.model)
                 .bind(if ok {Some(serde_json::to_string(&self.marks)?)}else{None})
@@ -418,7 +501,8 @@ impl Story {
                 .await?;
             send(out, json!({"verified":ok,"samples":len,"section":self.n}))?;
             self.n += 1;
-            self.done = true;
+            self.reconnect_tried = false;
+            self.wait_notified = false;
             if self.precise {
                 let target: i64 = sqlx::query_scalar("SELECT minutes FROM jobs WHERE id=?")
                     .bind(&self.id)
@@ -464,6 +548,10 @@ impl Story {
                     self.invalidate();
                     self.interrupted = false;
                     self.id = id;
+                    self.recent = None;
+                    self.reposition = false;
+                    self.reconnect_tried = false;
+                    self.cursor_floor = self.generation;
                     self.n = 0;
                     self.precise = sqlx::query_scalar("SELECT precise FROM jobs WHERE id=?")
                         .bind(&self.id)
@@ -503,6 +591,8 @@ impl Story {
                 if name != "next_section" {
                     self.interrupted = false;
                     self.invalidate();
+                    self.cursor_floor = self.generation;
+                    self.reposition = name == "seek_story";
                     self.n = section;
                     self.precise = row.get("precise");
                     let mut offset: i64 = row.get("offset");
@@ -528,6 +618,27 @@ impl Story {
                         .bind(&self.id)
                         .execute(d)
                         .await?;
+                    if name == "resume_story"
+                        && offset > 0
+                        && let Some((job, n, pcm)) = &self.recent
+                        && job == &self.id
+                        && *n == self.n
+                        && offset as usize <= pcm.len() / 2
+                    {
+                        self.replay = Some(Replay {
+                            section: self.n,
+                            offset: offset as usize,
+                            chunk: pcm.clone(),
+                            ratio: 1.,
+                            ..Default::default()
+                        });
+                        self.waiting = Some(f.clone());
+                        send(
+                            out,
+                            json!({"flush":true,"base":offset,"gen":self.generation,"job":self.id,"working":false,"notice":"Continuing buffered audio. Transcript unverified."}),
+                        )?;
+                        return Ok(None);
+                    }
                     if self.restore_prefix(d, out, offset).await? {
                         self.waiting = Some(f.clone());
                         return Ok(None);
@@ -539,9 +650,19 @@ impl Story {
                         }
                         return Ok(Some(json!({"paused":true,"stay_silent":true})));
                     }
+                    if offset > 0 && name == "resume_story" {
+                        self.interrupted = true;
+                        send(
+                            out,
+                            json!({"state":"Paused","boundary":true,"notice":"Saved audio could not be aligned. Say which chapter to play, or ask to restart this section."}),
+                        )?;
+                        return Ok(Some(
+                            json!({"error":"No aligned audio. Ask before restarting the current chapter.","chapter":self.n+1}),
+                        ));
+                    }
                     send(
                         out,
-                        json!({"flush":true,"working":false,"state":"Preparing","notice":"Restarting at the closest section boundary"}),
+                        json!({"flush":true,"working":false,"gen":self.generation,"state":"Preparing","notice":"Preparing narration"}),
                     )?;
                 } else if self.interrupted || row.get::<bool, _>("paused") {
                     return Ok(Some(json!({"paused":true})));
@@ -554,6 +675,10 @@ impl Story {
             }
             "cancel_story" | "pause_story" => {
                 self.invalidate();
+                self.interrupted = true;
+                if name == "cancel_story" {
+                    self.recent = None;
+                }
                 sqlx::query(if name == "pause_story" {
                     "UPDATE jobs SET paused=1 WHERE id=?"
                 } else {
@@ -650,6 +775,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let mut captions = false;
     let mut command = String::new();
     let mut resume_due = None;
+    let mut turn = AnswerTurn::default();
 
     s.discard = false;
     loop {
@@ -658,10 +784,11 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         v=ctrl.recv()=>{let Some(v)=v else{return Ok(())};
         if let Some(m)=v["mute"].as_bool(){s.muted=m;while audio.try_recv().is_ok(){} if m&&ready{let _=flush.try_send(());priority.try_send(wire(json!({"realtimeInput":{"audioStreamEnd":true}})))?;}}
         if v["cut"]==true{
+        turn.new_input();
         if s.awaiting_opening(){Lookup::cancel(&mut lookup,&priority)?;continue}
         command.clear();resume_due=None;
         let cur=&v["cursor"];
-        if cur["job"]==s.id && let (Some(n),Some(pos))=(cur["section"].as_i64(),cur["played"].as_i64()){cursor(d,&s.id,n,pos).await?;}
+        if cur["job"]==s.id && s.accept_cursor(cur) && let (Some(n),Some(pos))=(cur["section"].as_i64(),cur["played"].as_i64()){s.record_played(d,n,pos).await?;}
         s.checkpoint(d).await?;
         // Provider interruption or turn completion can win the race with
         // the device. A late cut must never discard a new conversational reply.
@@ -687,6 +814,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             };
             let notice=result["error"].as_str().unwrap_or("").to_owned();
             if !notice.is_empty(){event(d,"task",&notice,model,id).await;}
+            turn.expect_reply();
             priority.try_send(job.answer(result))?;
             send(out,json!({"discovery":view,"notice":notice,"working":false,"delegated":code=="delegation complete"}))?;
             event(d,"research",code,model,id).await;
@@ -696,24 +824,38 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if v["stopTask"]==true{Lookup::cancel(&mut lookup,&priority)?;send(out,json!({"working":false,"notice":""}))?;}
         if let Some(flag)=v["captions"].as_bool(){captions=flag}
         if let Some(text)=v["text"].as_str()&&ready&&!text.trim().is_empty(){
+        turn.new_input();
         if v.get("document").is_some(){
             match workflow::Attachment::parse(&v){
                 Ok(doc)=>s.attachment=Some(doc),
                 Err(e)=>{send(out,json!({"notice":e}))?;continue}
             }
         }
+        let was_reading=s.last_audio.is_some();
         Lookup::cancel(&mut lookup,&priority)?;s.checkpoint(d).await?;
-        if !s.awaiting_opening(){s.take_floor(&priority)?;s.invalidate();}send(out,json!({"flush":true,"working":false,"gen":s.generation}))?;priority.try_send(wire(json!({"realtimeInput":{"text":text}})))?;}
+        if !s.awaiting_opening(){s.take_floor(&priority)?;s.invalidate();}
+        command.clear();
+        resume_due=if s.parked.is_some()&&resume_request(text){Some(Instant::now()+Duration::from_millis(1400))}else{None};
+        send(out,json!({"flush":true,"working":false,"gen":s.generation}))?;
+        if s.attachment.is_none() && let Some(job)=s.side_question(text,a,id,&mut turn).await? {
+            // Old narration can still be arriving after the writer answers.
+            // Wait for its actual provider interruption or end-of-turn fence.
+            s.discard=was_reading;
+            lookup=Some(job);
+            send(out,json!({"working":true,"notice":"Checking the story so far…"}))?;
+        }else{priority.try_send(wire(json!({"realtimeInput":{"text":text}})))?;}
+        }
         if let Some(job)=v["resume"].as_str(){s.checkpoint(d).await?;s.take_floor(&priority)?;s.invalidate();s.parked=None;resume_due=None;command.clear();s.id=job.to_string();
         if let Some((n,off,precise))=sqlx::query_as::<_,(i64,i64,bool)>("SELECT section,offset,precise FROM jobs WHERE id=? AND status!='cancelled'").bind(job).fetch_optional(d).await?{
         let (n,off)=if v["bookmark"]==true{
         let mark:Option<String>=sqlx::query_scalar("SELECT bookmark FROM jobs WHERE id=?").bind(job).fetch_one(d).await?;
         mark.and_then(|m|{let (n,o)=m.split_once(':')?;Some((n.parse().ok()?,o.parse().ok()?))}).unwrap_or((n,off))
         }else{(n,off)};
-        s.n=n;s.precise=precise;s.interrupted=false;
+        s.n=n;s.precise=precise;s.interrupted=false;s.cursor_floor=s.generation;s.reposition=v["bookmark"]==true;
+        sqlx::query("UPDATE jobs SET paused=0 WHERE id=? AND status!='cancelled'").bind(job).execute(d).await?;
         if !s.replay(d,out,n,off,v["accepted"]==true).await?{send(out,json!({"notice":"No verified audio. Ask Katha to resume at the section start.","boundary":true}))?}}
         }
-        if let (Some(job),Some(n),Some(pos))=(v["job"].as_str(),v["section"].as_i64(),v["played"].as_i64())&&job==s.id{cursor(d,job,n,pos).await?;}
+        if let (Some(job),Some(n),Some(pos))=(v["job"].as_str(),v["section"].as_i64(),v["played"].as_i64())&&job==s.id && s.accept_cursor(&v){s.record_played(d,n,pos).await?;}
         if let Some(e)=v["event"].as_str()&&matches!(e,"capture"|"echo"|"first played"|"drop"|"underrun"|"overrun"){event(d,"audio",e,model,id).await;}
         }
         _=tick.tick()=>{
@@ -734,6 +876,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
             command.clear();
         }
+        s.can_resume = !handle.is_empty();
         s.check_delivery(d,out,&priority).await?;
         s.pump(d,out).await?;
         if !ready&&start.elapsed()>Duration::from_secs(15){anyhow::bail!("Setup timeout")}
@@ -742,27 +885,48 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if !s.id.is_empty()&&!sqlx::query_scalar::<_,bool>("SELECT status!='cancelled' FROM jobs WHERE id=?").bind(&s.id).fetch_optional(d).await?.unwrap_or(false){
         s.take_floor(&priority)?;s.discard= !s.script.is_empty();s.invalidate();s.id.clear();send(out,json!({"flush":true,"working":false,"state":"Listening"}))?;}
         }
-        if ready&&let Some(f)=s.waiting.clone()&&s.script.is_empty()&&s.replay.is_none()&&lookup.is_none(){
+        if ready && !turn.busy() && !s.interrupted &&let Some(f)=s.waiting.clone()&&s.script.is_empty()&&s.replay.is_none()&&lookup.is_none(){
+        if s.refresh_tool {
+            s.refresh_tool=false;
+            let mut refresh=response(&f,json!({"recover":true,"instruction":"Call next_section now, silently, for a replacement passage."}));
+            let result=&mut refresh["toolResponse"]["functionResponses"][0];
+            result["willContinue"]=json!(true);
+            result["scheduling"]=json!("INTERRUPT");
+            priority.try_send(wire(refresh))?;
+            s.refresh_deadline=Some(Instant::now()+Duration::from_millis(1500));
+        }
+        if s.refresh_deadline.is_some_and(|until| Instant::now()<until){continue}
+        s.refresh_deadline=None;
         let r=sqlx::query("SELECT status,error,minutes,paused,script,target_wpm,(SELECT coalesce(sum(CASE WHEN prior.samples>0 THEN prior.samples/24000.0 ELSE 60.0 END),0.0) FROM parts prior WHERE prior.job=jobs.id AND prior.n<parts.n) AS before_seconds FROM jobs LEFT JOIN parts ON job=id AND n=? WHERE id=?").bind(s.n).bind(&s.id).fetch_optional(d).await?;
         if let Some(r)=r{
         let result=if r.get::<&str,_>("status")=="cancelled" || r.get::<bool,_>("paused"){json!({"paused":true})}
         else if s.n>=r.get::<i64,_>("minutes"){json!({"finished":true})}
-        else if let Some(script)=r.get::<Option<String>,_>("script"){s.playing_story=true;s.script=script;
-        s.sent_at=Some(Instant::now());
-        let reading=if let Some(rest)=s.suffix.clone(){rest}else{s.words.clear();s.marks.clear();s.pcm.clear();s.script.clone()};
+        else if let Some(script)=r.get::<Option<String>,_>("script"){s.waiting_since=None;s.wait_notified=false;s.playing_story=true;s.script=script;
+        let mut reading=s.prepare_reading();
         s.discard=false;
-        if s.retry>0 && !s.pcm.is_empty() && !s.precise {send(out,json!({"base":s.pcm.len()/2}))?;}
-        send(out,json!({"job":s.id,"title":format!("Section {}",s.n+1),"startSeconds":r.get::<f64,_>("before_seconds"),"startSection":s.n,"wpm":r.get::<i64,_>("target_wpm"),"minutes":r.get::<i64,_>("minutes")}))?;
-        json!({"script":reading,"retryReading":s.retry>0,"targetWpm":r.get::<i64,_>("target_wpm"),"last":s.n+1==r.get::<i64,_>("minutes")})}
+        send(out,json!({"job":s.id,"base":if s.suffix.is_some(){s.pcm.len()/2}else{0},"title":format!("Section {}",s.n+1),"startSeconds":r.get::<f64,_>("before_seconds"),"startSection":s.n,"wpm":r.get::<i64,_>("target_wpm"),"minutes":r.get::<i64,_>("minutes")}))?;
+        reading["targetWpm"]=json!(r.get::<i64,_>("target_wpm"));
+        reading["last"]=json!(s.n+1==r.get::<i64,_>("minutes")&&!s.has_more());
+        reading}
         else if r.get::<&str,_>("status")=="failed"{
-        send(out,json!({"notice":r.get::<Option<String>,_>("error").unwrap_or_else(||"Story writing failed".into()),"state":"Listening"}))?;
+        send(out,json!({"preparing":false,"notice":r.get::<Option<String>,_>("error").unwrap_or_else(||"Story writing failed".into()),"state":"Listening"}))?;
         json!({"error":r.get::<Option<String>,_>("error")})}
-        else{continue};
+        else{
+            let since=s.waiting_since.get_or_insert_with(Instant::now);
+            if since.elapsed()>Duration::from_secs(2) && !s.wait_notified {
+                s.wait_notified=true;
+                send(out,json!({"preparing":true,"notice":if s.n==0{"Preparing the verified opening…"}else{"Preparing the next passage. Narration will continue automatically."}}))?;
+            }
+            continue
+        };
         let more=result["script"].is_string();
         let finished=result["finished"]==true;
         let mut reply=response(&f,result);
         reply["toolResponse"]["functionResponses"][0]["willContinue"]=json!(more);
-        if !more{s.waiting=None;if finished{reply["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");}}
+        if more && (s.n>0 || s.suffix.is_some() || s.delivery_retry || s.retry>0){
+            reply["toolResponse"]["functionResponses"][0]["scheduling"]=json!("INTERRUPT");
+        }
+        if !more{s.waiting=None;if finished{send(out,json!({"turnEnd":true,"preparing":false}))?;reply["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");}}
         priority.try_send(wire(reply))?;
         }}
         }
@@ -776,6 +940,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if v["sessionResumptionUpdate"]["resumable"]==false{handle.clear()}
         if v["sessionResumptionUpdate"]["resumable"]==true{*handle=v["sessionResumptionUpdate"]["newHandle"].as_str().unwrap_or("").into()}
         if let Some(ids)=v["toolCallCancellation"]["ids"].as_array(){
+            if lookup.as_ref().is_some_and(|job:&Lookup|job.cancelled_by(ids)){lookup=None;turn.new_input();send(out,json!({"working":false,"notice":""}))?;}
             if s.parked.as_ref().is_some_and(|f|ids.contains(&f["id"])){s.parked=None;}
             if s.waiting.as_ref().is_some_and(|f|ids.contains(&f["id"])){
                 s.checkpoint(d).await?;s.invalidate();s.interrupted=true;
@@ -784,17 +949,26 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         if v.get("goAway").is_some(){anyhow::bail!("GoAway")}
         let sc=&v["serverContent"];
-        if sc["interrupted"]==true{s.checkpoint(d).await?;Lookup::cancel(&mut lookup,&priority)?;if !s.awaiting_opening(){s.take_floor(&priority)?;s.playing_story=false;s.invalidate();}s.discard=false;send(out,json!({"flush":true,"working":false,"state":"Listening","notice":"","gen":s.generation}))?;}
+        let side_boundary=sc["interrupted"]==true && s.discard && s.interrupted && turn.signature.is_some();
+        if (sc["interrupted"]==true && !side_boundary) || sc["inputTranscription"]["text"].as_str().is_some_and(|s|!s.trim().is_empty()){turn.new_input();}
+        if side_boundary {s.discard=false;}
+        else if sc["interrupted"]==true{s.checkpoint(d).await?;Lookup::cancel(&mut lookup,&priority)?;if !s.awaiting_opening(){s.take_floor(&priority)?;s.playing_story=false;s.invalidate();}s.discard=false;send(out,json!({"flush":true,"working":false,"state":"Listening","notice":"","gen":s.generation}))?;}
         if s.interrupted && s.parked.is_some() && let Some(fragment)=sc["inputTranscription"]["text"].as_str(){
             resume_due=None;
             if command.len()+fragment.len()<=512 {command.push_str(fragment);}else{command.clear();command.push('?');}
-            if sc["inputTranscription"]["finished"]==true && resume_request(&command){resume_due=Some(Instant::now()+Duration::from_millis(900));}
+            if sc["inputTranscription"]["finished"]==true {
+                if resume_request(&command){resume_due=Some(Instant::now()+Duration::from_millis(900));}
+                else if lookup.is_none() && let Some(job)=s.side_question(&command,a,id,&mut turn).await?{
+                    lookup=Some(job);
+                    send(out,json!({"working":true,"notice":"Checking the story so far…"}))?;
+                }
+            }
         }
         if sc["turnComplete"]==true && !command.is_empty(){
             if lookup.is_none() && resume_request(&command){resume_due=Some(Instant::now()+Duration::from_millis(250));}
             command.clear();
         }
-        if !s.discard&&s.replay.is_none()&&resume_due.is_none(){ if captions&&let Some(line)=sc["outputTranscription"]["text"].as_str(){send(out,json!({"caption":line}))?;}
+        if !s.discard&&s.refresh_deadline.is_none()&&s.replay.is_none()&&resume_due.is_none()&&lookup.is_none()&&(!s.script.is_empty()||(!turn.answered&&s.suffix.is_none())){ if captions&&let Some(line)=sc["outputTranscription"]["text"].as_str(){send(out,json!({"caption":line}))?;}
         if let Some(x)=sc["outputTranscription"]["text"].as_str()&&!s.script.is_empty()&&s.words.len()<64000{s.words.push_str(x);
             let at=s.pcm.len()/2;
             if at>0 && s.marks.len()<1500{s.marks.push((at,s.words.split_whitespace().count().saturating_sub(1)));}
@@ -802,25 +976,44 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if let Some(parts)=sc["modelTurn"]["parts"].as_array(){for p in parts{
         if let Some(b)=p["inlineData"]["data"].as_str(){
         s.sent_at=None;
+        if s.script.is_empty(){turn.speaking=true;}else{s.last_audio=Some(Instant::now());}
         s.playing_story= !s.script.is_empty();
         if first{event(d,"live","first generated",model,id).await;first=false}
-        if !s.script.is_empty()&&s.pcm.len()<8500000{s.pcm.extend(B64.decode(b)?)}
-        s.seq+=1;
-        if !s.precise||s.script.is_empty(){send(out,json!({"pcm":b,"seq":s.seq,"gen":s.generation,"ms":start.elapsed().as_millis(),"job":if s.script.is_empty(){""}else{&s.id},"section":s.n}))?;}
-        }}}}
-        if sc["turnComplete"]==true{s.playing_story=false;s.discard=false;s.finish(d,out).await?;s.generation+=1;send(out,json!({"turnEnd":true}))?;}
+        if !s.script.is_empty(){
+            let audio=B64.decode(b)?;
+            anyhow::ensure!(s.pcm.len()+audio.len()<=8500000,"Narration exceeded section audio limit");
+            s.pcm.extend(audio);
+        }else{
+            s.seq+=1;
+            send(out,json!({"pcm":b,"seq":s.seq,"gen":s.generation,"ms":start.elapsed().as_millis(),"job":"","section":s.n}))?;
+        }
+        }}}
+        s.release(out,start.elapsed().as_millis())?;
+        }
+        if sc["turnComplete"]==true{turn.complete();s.playing_story=false;s.discard=false;s.finish(d,out).await?;s.generation+=1;send(out,json!({"turnEnd":true}))?;}
         if let Some(fs)=v["toolCall"]["functionCalls"].as_array(){for f in fs{
         let Some(fid)=f["id"].as_str() else{continue};
         if !s.seen.insert(fid.to_owned()){continue}
+        if f["name"]=="next_section" && s.refresh_deadline.is_some() && !s.interrupted && s.waiting.is_some(){
+            let old=s.waiting.replace(f.clone()).unwrap();
+            let mut end=response(&old,json!({"closed":true}));
+            end["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");
+            priority.try_send(wire(end))?;
+            s.refresh_deadline=None;
+            event(d,"story","fresh recovery tool",model,id).await;
+            continue
+        }
         if matches!(f["name"].as_str(),Some("resume_story"|"seek_story"|"start_story"|"replace_story"|"cancel_story"|"pause_story")){
             command.clear();resume_due=None;
-            if let Some(old)=s.parked.take(){
+            if f["name"]=="pause_story"{
+                s.take_floor(&priority)?;
+            }else if let Some(old)=s.parked.take(){
                 let mut end=response(&old,json!({"closed":true}));
                 end["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");
                 priority.try_send(wire(end))?;
             }
         }
-        if f["name"]=="resume_story" && !s.interrupted && s.waiting.is_some(){
+        if (f["name"]=="resume_story" && !s.interrupted && s.waiting.is_some()) || (f["name"]=="start_story" && turn.started){
             let mut skip=response(f,json!({"pending":true}));
             skip["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");
             priority.try_send(wire(skip))?;
@@ -833,6 +1026,12 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         if f["name"]=="list_scripture_stories"||f["name"]=="delegate_task"||f["name"]=="source_question"{
           resume_due=None;command.clear();
+          if lookup.as_ref().is_some_and(Lookup::is_side_question)|| !turn.delegate(f){
+              let mut answer=response(f,json!({"duplicate":true}));
+              answer["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");
+              priority.try_send(wire(answer))?;
+              continue
+          }
           let mut request=f.clone();
           if f["name"]=="source_question"{
               let data=s.tool(f,d,out,id).await?.unwrap_or(Value::Null);
@@ -840,7 +1039,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
           }
           Lookup::cancel(&mut lookup,&priority)?;
           if !s.awaiting_opening(){s.take_floor(&priority)?;}
-          if s.replay.is_some()||s.playing_story{s.checkpoint(d).await?;s.invalidate();send(out,json!({"flush":true,"working":false,"gen":s.generation}))?;}
+          if s.replay.is_some()||s.playing_story||!s.script.is_empty(){s.checkpoint(d).await?;s.invalidate();send(out,json!({"flush":true,"working":false,"gen":s.generation}))?;}
           lookup=Some(Lookup::start(&request,a,id));
           send(out,json!({"notice":"Working with NVIDIA…","discovery":null,"working":true}))?;
           continue
@@ -850,13 +1049,163 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let accepted=result["accepted"].is_string();
         let pending=result["pending"]==true;
         let mut answer=response(f,result);
-        if accepted{answer["toolResponse"]["functionResponses"][0]["willContinue"]=json!(true);}
+        if accepted{turn.started=true;turn.expect_reply();answer["toolResponse"]["functionResponses"][0]["willContinue"]=json!(true);}
         if pending{answer["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");}
         if f["name"]=="next_section"&&s.interrupted{answer["toolResponse"]["functionResponses"][0]["scheduling"]=json!("SILENT");}
         priority.try_send(wire(answer))?;}
         }}
         }
         Some(b)=audio.recv()=>{if ready&&!s.muted&&frames.try_send(wire(json!({"realtimeInput":{"audio":{"data":B64.encode(b),"mimeType":"audio/pcm;rate=16000"}}}))).is_err(){event(d,"audio","drop",model,id).await;}}
+        }
+    }
+}
+impl Story {
+    async fn side_question(
+        &self,
+        text: &str,
+        app: &App,
+        id: &str,
+        turn: &mut AnswerTurn,
+    ) -> anyhow::Result<Option<Lookup>> {
+        let Some(stream) = self.parked.as_ref() else {
+            return Ok(None);
+        };
+        if !self.interrupted || !story_question(text) {
+            return Ok(None);
+        }
+        let Some((section,language))=sqlx::query_as::<_,(i64,String)>("SELECT section,coalesce(language,'Hindi') FROM jobs WHERE id=? AND status!='cancelled'").bind(&self.id).fetch_optional(&app.db).await? else{return Ok(None)};
+        let heard = checkpoint::heard(&app.db, &self.id, section).await?;
+        if heard.as_array().is_none_or(Vec::is_empty) {
+            return Ok(None);
+        }
+        let request = json!({"name":"source_question","args":{"question":text,"language":language},"heard":heard});
+        Ok(turn
+            .delegate(&request)
+            .then(|| Lookup::side_question(stream, &request, app, id)))
+    }
+    async fn record_played(&mut self, db: &SqlitePool, n: i64, pos: i64) -> anyhow::Result<()> {
+        if self.reposition {
+            cursor(db, &self.id, n, pos).await?;
+            self.reposition = false;
+        } else {
+            storage::advance_cursor(db, &self.id, n, pos).await?;
+        }
+        Ok(())
+    }
+    fn accept_cursor(&self, frame: &Value) -> bool {
+        frame["gen"]
+            .as_u64()
+            .is_none_or(|g| g >= self.cursor_floor && g <= self.generation)
+    }
+}
+
+// Restrict local routing to questions with an explicit narrative context.
+// Ambiguous requests, external searches and playback commands go to Live.
+fn story_question(input: &str) -> bool {
+    let t = input.to_lowercase();
+    if t.len() > 4000
+        || [
+            "web search",
+            "search the web",
+            "दूसरी कहानी",
+            "नई कहानी",
+            "another story",
+            "continue",
+            "resume",
+            "आगे सुनाओ",
+            "पीछे जाओ",
+        ]
+        .iter()
+        .any(|x| t.contains(x))
+    {
+        return false;
+    }
+    let question = t.contains('?')
+        || [
+            "क्यों",
+            "कैसे",
+            "किसने",
+            "क्या",
+            "कौन",
+            "कब",
+            "why ",
+            "what ",
+            "who ",
+            "kaun ",
+            "kyun ",
+            "kya ",
+        ]
+        .iter()
+        .any(|x| t.contains(x));
+    question
+        && [
+            "शुरुआत",
+            "पात्र",
+            "कहानी में",
+            "इस कहानी",
+            "कथा में",
+            "अभी जो",
+            "पहले जो",
+            "in the story",
+            "in this story",
+            "character",
+            "at the beginning",
+            "kahani mein",
+            "shuruaat",
+        ]
+        .iter()
+        .any(|x| t.contains(x))
+}
+// Track a single delegated answer across multiple nonblocking provider turns.
+// Keep the request signature in memory only until new listener input.
+#[derive(Default)]
+struct AnswerTurn {
+    started: bool,
+    signature: Option<u64>,
+    expected: Option<Instant>,
+    speaking: bool,
+    answered: bool,
+}
+impl AnswerTurn {
+    fn new_input(&mut self) {
+        *self = Self::default();
+    }
+    fn delegate(&mut self, f: &Value) -> bool {
+        let args = &f["args"];
+        let request = ["request", "question", "scripture"]
+            .iter()
+            .find_map(|k| args[*k].as_str())
+            .unwrap_or("");
+        let key = request
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches(['?', '!', '.', '।'])
+            .to_lowercase();
+        use std::hash::{Hash, Hasher};
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut digest);
+        let key = digest.finish();
+        if self.answered || self.signature.as_ref() == Some(&key) {
+            return false;
+        }
+        self.signature = Some(key);
+        true
+    }
+    fn expect_reply(&mut self) {
+        self.expected = Some(Instant::now());
+        self.speaking = false;
+        self.answered = false;
+    }
+    fn busy(&self) -> bool {
+        self.expected
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(if self.speaking { 45 } else { 2 }))
+    }
+    fn complete(&mut self) {
+        if self.speaking {
+            self.answered = (self.started || self.signature.is_some()) && self.expected.is_some();
+            self.expected = None;
+            self.speaking = false;
         }
     }
 }
@@ -917,6 +1266,7 @@ fn resume_request(text: &str) -> bool {
 }
 #[derive(Default)]
 struct Replay {
+    prefix: bool,
     section: i64,
     offset: usize,
     chunk: Vec<u8>,
@@ -990,17 +1340,40 @@ impl Story {
         let end = (start + 14400).min(r.chunk.len());
         if end > start {
             self.seq += 1;
-            send(
-                out,
-                json!({"pcm":B64.encode(&r.chunk[start..end]),"gen":self.generation,"seq":self.seq,"job":self.id,"section":r.section,"cached":true}),
-            )?;
+            let mut packet = json!({"pcm":B64.encode(&r.chunk[start..end]),"gen":self.generation,"seq":self.seq,"job":self.id,"section":r.section,"cached":true});
+            if start == 0 {
+                packet["base"] = json!(0);
+            }
+            send(out, packet)?;
+            // Give the provider time to begin the uncached suffix while the
+            // worklet plays the last buffered words. Keep replay interruptible.
+            let lead = if r.prefix || self.waiting.is_some() {
+                1800
+            } else {
+                600
+            };
             r.due = Some(
                 r.due
-                    .unwrap_or_else(|| Instant::now() - Duration::from_millis(600))
+                    .unwrap_or_else(|| Instant::now() - Duration::from_millis(lead))
                     + Duration::from_secs_f64((end - start) as f64 / 48000.),
             );
         }
         if end == r.chunk.len() {
+            if r.prefix {
+                self.n = r.section;
+                self.replay = None;
+                if self.suffix.as_deref() == Some("") {
+                    self.script =
+                        sqlx::query_scalar("SELECT script FROM parts WHERE job=? AND n=?")
+                            .bind(&self.id)
+                            .bind(self.n)
+                            .fetch_one(d)
+                            .await?;
+                    self.finish(d, out).await?;
+                    self.generation += 1;
+                }
+                return Ok(());
+            }
             r.chunk.clear();
             r.offset = 0;
             r.section += 1;

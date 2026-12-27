@@ -287,3 +287,45 @@ try {
 
 ### Final build checks
 - cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings and cargo test --locked passed. The Rust suite ran 50 binary and eight integration tests. Opt-in checks are reported separately. The Vite production build, frontend ESLint and 13 JavaScript tests passed. cargo build --release --locked passed. All six Playwright tests passed, including the attachment consent path. node web/tests/recovery.mjs passed both model configurations with a simulated WebSocket and device change.
+
+## Playback, repeated replies and pause recovery
+
+Ran cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (57 binary tests and eight integration tests passed, eight opt-in checks skipped), npm.cmd run lint, npm.cmd test (14 passed), npm.cmd run build, cargo build --release --locked, npm.cmd run e2e (six passed) and node web/tests/recovery.mjs (both model configurations passed with simulated sockets). Localhost returned HTTP 200.
+
+The Rust duplex fixture now injects different IDs for the same question and a duplicate spoken turn. It asserts one output. A separate test checks two pauses inside a buffered section with nine seconds of generated lead, exact PCM offsets, and rejection of stale generation reports. The simulated 20-minute test still passes. The targeted evidence repair has fixture coverage for preserving prior citations. No real long-form or physical speaker test was run for this revision.
+
+For the opt-in live pause test, use the live-test environment variable above and run node web/tests/live20.mjs --pause with the service idle. The two runs used Gemini Live 1 and the selected NVIDIA writer, real-time muted Chromium playback, a silent microphone and typed Hindi pause and Hinglish resume. Both requested one minute of Hindi fiction. Both reached the transcript-matched ending once, with no manual recovery or web sources. Both failed overall timing acceptance.
+
+| Run | First story render | Resume cursor difference | Max narration gap | Rendered story | Ack |
+| --- | --- | --- | --- | --- | --- |
+| Initial | 14.713 s | 230 samples (9.6 ms) | 299 ms | 51.50 s | 583 ms |
+| Increased continuation lead | 10.159 s | 417 samples (17.4 ms) | 45 ms | 34.89 s | Invalid measurement |
+
+Each run logged one underrun. In the second run it occurred before the story. Pre-acceptance audio made the second acknowledgement estimate negative. The harness now rejects missing acknowledgement data and ignores render intervals starting before acceptance. After these runs the Rust writer gained a bounded length correction for one-minute fiction, and the acknowledgement guard was tightened. These final edits passed offline checks and have not had another paid provider run. Cursor differences compare browser observations, with no physical acoustic measurement.
+
+## Ten-minute Hindi narration with a planned midpoint question
+
+**Failed at section four.** Ran the installed Quick Start release with Gemini Live 1 and nvidia/nemotron-3.5-super-vl-120b-a12b. Used a new fictional Hindi story, Chromium, virtual silent input and muted real-time AudioWorklet output. Input was typed. This test measures rendered samples and browser timing, without physical microphone or speaker measurements.
+
+- First story render came 15.566 seconds after the request. Conversation audio began before the job handoff, so acknowledgement timing is inconclusive.
+- After two verified sections (70.56 seconds), there was no new audio even after the automatic retry. Four written sections were available. The harness sent one extra resume prompt at 153.3 seconds of wall time. Section three began at 155.7 seconds. The wall-clock gap was about 67 seconds. The worklet clock recorded 59.6 seconds.
+- Section three matched its script. Section four produced two incomplete turns. The app paused. SQLite showed all ten written, three verified, no saved audio or prefix for section four, and a cursor of 168892 samples behind the earlier high-water position of 257281 samples within that section. This does not establish which words repeated.
+- The harness timed out after 100 seconds without further story playback. About 334 seconds elapsed. Browser output attributed 148.30 seconds to narration including incomplete attempts. The three verified sections total 130.50 seconds. The five-minute question, Hinglish resume after that question, and ending were never reached. The run exited 1. The harness was then changed to print a final summary on stall as well.
+
+Reproduce only with available provider quota and Katha idle in Quick Start mode.
+
+```powershell
+Set-Location D:\Story_App
+$env:KATHA_LIVE_CHECK='yes'
+try { node web/tests/live20.mjs --ten } finally { Remove-Item Env:KATHA_LIVE_CHECK }
+```
+
+## Delivery regression checks and provider runs
+
+Used the same command as the ten-minute test above, with the same configured providers and muted real-time Chromium output. The following are successive builds. No ten-minute run passed all criteria.
+
+- First revision recovered the silent section-three transition automatically, with a 4.237 s maximum measured gap. Section three then deviated from the script after about 33 words. The test stopped at 137.58 seconds of rendered narration. This led to checking alignment throughout a passage and persisting its remaining script.
+- Second revision reached all ten sections, with 564.69 seconds of rendered story audio. First render 8.621 s, acknowledgement 682 ms. A typed Hindi question at 300.48 s produced one conversational generation with the expected keyword. It was not delegated. The Hinglish resume was in the same section, 659 samples (27.46 ms) from the prior reported cursor. The browser logged ten underruns and a longest completed gap of 46.821 s. Three reconnections occurred. Eight sections matched, the ninth was unverified, and the final section paused with 524 characters of saved text remaining. The stall timeout fired after another 100 seconds without progress. No ending was verified.
+- Added direct in-story question routing, early rejection of unrelated openings, a new recovery tool request and shorter first silent timeout. The separate one-minute test used node web/tests/live20.mjs --question with KATHA_LIVE_CHECK=yes. It confirmed NVIDIA delegation and an answer keyword, with two audio generations, 27.5 ms resume difference, one verified ending, 45 ms maximum gap and zero underruns. It missed first audio (21.481 s) and duration (50.56 s). The subsequent change discards late outgoing narration until the interrupted provider turn ends. The harness now requires one answer generation.
+- Repeated --question on the revised interruption boundary. The provider acknowledged at 629 ms and narration began at 11.973 s. NVIDIA delegation was observed. Exactly one answer generation contained the expected keyword. The same section resumed 1853 samples (77.2 ms) from the last observed position. One transcript-matched ending played with no underruns and a 45 ms maximum gap. The 60-second request rendered 39.57 seconds, so the harness exited 1. The later short-fiction pacing change requests only a missing middle from the editor when practical. It passed the local preservation test and has not been remeasured live.
+- Final checks passed with cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (65 binary and eight integration tests passed, eight opt-in checks ignored), cargo build --release --locked, node --check web/tests/live20.mjs, npm.cmd run e2e (six passed), and node web/tests/recovery.mjs (both simulated voice configurations). These results do not establish a ten-minute live pass. The later recovery and answer changes have not had another long provider run.

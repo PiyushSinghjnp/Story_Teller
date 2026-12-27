@@ -3,9 +3,11 @@ use super::*;
 // Only aligned assistant output with a device playback observation is eligible.
 // A seek into a later chapter does not imply that earlier chapters played.
 pub(super) async fn heard(db: &SqlitePool, id: &str, section: i64) -> anyhow::Result<Value> {
-    let rows=sqlx::query("SELECT n,script,evidence,heard,samples,verified,alignment,ratio FROM parts JOIN jobs ON jobs.id=parts.job WHERE job=? AND n<=? AND heard>0 ORDER BY n DESC LIMIT 5").bind(id).bind(section).fetch_all(db).await?;
+    let rows=sqlx::query("SELECT n,script,evidence,heard,samples,verified,alignment,ratio FROM parts JOIN jobs ON jobs.id=parts.job WHERE job=? AND n<=? AND heard>0 ORDER BY (n=0) DESC,n DESC LIMIT 6").bind(id).bind(section).fetch_all(db).await?;
     let mut context = Vec::new();
-    for row in rows.into_iter().rev() {
+    let mut rows = rows;
+    rows.sort_by_key(|row| row.get::<i64, _>("n"));
+    for row in rows {
         let n: i64 = row.get("n");
         let samples: i64 = row.get("samples");
         let at = (row.get::<i64, _>("heard") as f64 / row.get::<f64, _>("ratio").max(0.1)) as usize;
@@ -53,14 +55,19 @@ pub(super) async fn heard(db: &SqlitePool, id: &str, section: i64) -> anyhow::Re
 // Only assistant output is stored. Never use the input transcript for alignment.
 impl Story {
     pub(super) async fn checkpoint(&self, db: &SqlitePool) -> anyhow::Result<()> {
-        if self.precise || self.script.is_empty() || self.pcm.is_empty() || self.words.is_empty() {
+        let (bytes, chars) = self.safe_prefix();
+        if self.precise
+            || bytes == 0
+            || chars == 0
+            || self.script.is_empty()
+            || self.pcm.is_empty()
+            || self.words.is_empty()
+        {
             return Ok(());
         }
-        if timing::remaining(&self.script, &self.words).is_none() {
-            return Ok(());
-        }
-        sqlx::query("UPDATE parts SET prefix_pcm=?, prefix_words=?, prefix_voice=?,alignment=? WHERE job=? AND n=? AND EXISTS (SELECT 1 FROM jobs WHERE id=job AND status!='cancelled')")
-            .bind(&self.pcm).bind(&self.words).bind(&self.model).bind(serde_json::to_string(&self.marks)?).bind(&self.id).bind(self.n).execute(db).await?;
+
+        sqlx::query("UPDATE parts SET prefix_pcm=?, prefix_words=?, prefix_voice=?,alignment=?,prefix_rest=? WHERE job=? AND n=? AND EXISTS (SELECT 1 FROM jobs WHERE id=job AND status!='cancelled')")
+            .bind(&self.pcm[..bytes]).bind(&self.words[..chars]).bind(&self.model).bind(serde_json::to_string(&self.marks.iter().filter(|(at,_)|*at<=bytes/2).collect::<Vec<_>>())?).bind(self.pending_suffix()).bind(&self.id).bind(self.n).execute(db).await?;
         Ok(())
     }
 
@@ -70,31 +77,51 @@ impl Story {
         out: &Out,
         offset: i64,
     ) -> anyhow::Result<bool> {
-        if self.precise || offset <= 0 {
+        if self.precise || offset < 0 {
             return Ok(false);
         }
-        let row=sqlx::query("SELECT script,prefix_pcm,prefix_words,alignment FROM parts WHERE job=? AND n=? AND prefix_voice=? AND prefix_pcm IS NOT NULL")
+        let row=sqlx::query("SELECT script,prefix_pcm,prefix_words,alignment,prefix_rest FROM parts WHERE job=? AND n=? AND prefix_voice=? AND prefix_pcm IS NOT NULL")
             .bind(&self.id).bind(self.n).bind(&self.model).fetch_optional(db).await?;
         let Some(row) = row else { return Ok(false) };
         let pcm: Vec<u8> = row.get("prefix_pcm");
         let words: String = row.get("prefix_words");
-        let Some(rest) = timing::remaining(row.get("script"), &words) else {
-            return Ok(false);
-        };
+        let script: &str = row.get("script");
         let start = (offset as usize).saturating_mul(2);
-        if start > pcm.len() || pcm.len() - start > 48000 * 6 {
+        if start > pcm.len() {
             return Ok(false);
         }
+        let rest = row.get::<Option<String>, _>("prefix_rest").filter(|rest| {
+            script
+                .split_whitespace()
+                .rev()
+                .take(rest.split_whitespace().count())
+                .eq(rest.split_whitespace().rev())
+        });
+        let Some(rest) = rest.or_else(|| timing::continuation(script, &words)) else {
+            return Ok(false);
+        };
         send(
             out,
             json!({"flush":true,"gen":self.generation,"base":offset,"job":self.id,"notice":"Resuming from saved audio. Word alignment is approximate.","state":"Preparing","working":false}),
         )?;
-        for chunk in pcm[start..].chunks(14400) {
-            self.seq += 1;
-            send(
-                out,
-                json!({"pcm":B64.encode(chunk),"seq":self.seq,"gen":self.generation,"job":self.id,"section":self.n,"cached":true}),
-            )?;
+        // A fast provider can be many seconds ahead. Pace long leads through
+        // the normal replay pump. Never move the heard cursor to the write head.
+        if pcm.len() - start > 48000 * 2 || rest.is_empty() {
+            self.replay = Some(Replay {
+                section: self.n,
+                offset: offset as usize,
+                chunk: pcm.clone(),
+                prefix: true,
+                ..Default::default()
+            });
+        } else {
+            for chunk in pcm[start..].chunks(14400) {
+                self.seq += 1;
+                send(
+                    out,
+                    json!({"pcm":B64.encode(chunk),"seq":self.seq,"gen":self.generation,"job":self.id,"section":self.n,"cached":true}),
+                )?;
+            }
         }
         self.marks = row
             .get::<Option<&str>, _>("alignment")
