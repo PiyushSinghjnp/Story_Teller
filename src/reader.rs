@@ -300,6 +300,7 @@ async fn run_browser(
     let mut child = cmd.spawn().ok()?;
     let result = tokio::select! {
         _=tx.closed()=>None,
+        _=child.wait()=>None,
         value=timeout(Duration::from_secs(11),snapshot(profile.path(),base,html))=>value.ok().flatten()
     };
     let _ = child.kill().await;

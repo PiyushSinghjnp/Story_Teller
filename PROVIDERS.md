@@ -1,16 +1,16 @@
 # Provider capability record
 
-Checked 2026-12-26. These are protocol and documentation checks. The account, selected model, supported languages, live voice and quota still need in-account verification.
+Protocol notes checked 2026-12-26. On 2026-12-28 a real Gemini 4 Live browser session verified Hindi playback with the test account. Account access, voice quality and available quota can vary.
 
 | Check | Gemini Live 1 | Gemini 4 Live |
 | --- | --- | --- |
 | Exact stable ID | gemini-live-1 | gemini-4-live |
 | Transport | v1beta BidiGenerateContent WSS, also Live Interactions outside this implementation | v1beta BidiGenerateContent WSS |
-| Authentication | Server API key via x-goog-api-key upgrade header, unverified against live account | Same |
+| Authentication | Server API key via x-goog-api-key upgrade header | Same header, verified during a live call |
 | Speech | mono PCM signed LE16, 16 kHz up and 24 kHz down | same |
-| Voice | Kore requested, language follows user. Hindi and code-switch quality untested | same |
+| Voice | Kore requested, language follows user | Hindi transcripts and rendered samples checked in Chromium |
 | VAD over chosen WS | Automatic and explicit activityStart/activityEnd with automatic disabled documented | Both documented |
-| Chosen mode | Continuous automatic VAD, 260 ms prefix and 450 ms silence, no frame resend | same |
+| Chosen mode | Continuous automatic VAD, 260 ms prefix and 850 ms silence, no frame resend | same |
 | Functions | NON_BLOCKING declarations and WHEN_IDLE response scheduling in default thinking mode | same, avoid elevated thinking modes for scheduling |
 | Limits | Free 5 RPM / 65k TPM / 20 RPD in published interactive table | Free 65k TPM, RPM and RPD listed as not set. Check account for availability |
 | Lifetime | Uncompressed audio session 15 min, socket around 60 min, GoAway around 57 min, client inactivity 120 s | same |
@@ -22,7 +22,7 @@ The raw tutorial uses a key in the query string. Katha uses the Google API key h
 
 ## NVIDIA hosted inference
 
-[Hosted example and authentication](https://docs.nvidia.com/nemo/microservices/26.3.1/troubleshooting/guardrails.html) and [OpenAI-compatible hosted NIM](https://docs.nvidia.com/nim-operator/guardrail). Fixed origin https://integrate.api.nvidia.com/v1 with Authorization Bearer. GET /models returned HTTP 200 without a key in a local probe. A successful listing cannot validate a key. Follow same-origin same-path next URLs or advertised cursors up to 50 pages. Capability labels based on the ID are hints. POST /chat/completions uses the explicitly selected model with system and user messages, max_tokens and stream true. No voice, VAD, tools, WS session or resumability used. Rate limits vary by account and model. No inference calls were made for documentation. Code surfaces numeric Retry-After and stops on HTTP errors.
+[Hosted example and authentication](https://docs.nvidia.com/nemo/microservices/26.3.1/troubleshooting/guardrails.html) and [OpenAI-compatible hosted NIM](https://docs.nvidia.com/nim-operator/guardrail). Fixed origin https://integrate.api.nvidia.com/v1 with Authorization Bearer. GET /models returned HTTP 200 without a key in a local probe. A successful listing cannot validate a key. Before saving or replacing the NVIDIA key, Katha sends a fixed test prompt with a one-token output limit. It prefers the selected writer when listed, otherwise it checks a known chat model from the catalog. The check can use quota. A successful reply or an explicit output-length cutoff confirms access to that model. Quota, connectivity or model access errors prevent saving. Follow same-origin same-path next URLs or advertised cursors up to 50 pages. Capability labels based on the ID are hints. POST /chat/completions uses the explicitly selected model with system and user messages, max_tokens and stream true. No voice, VAD, tools, WS session or resumability used. Rate limits vary by account and model. No inference calls were made for documentation. Code surfaces numeric Retry-After and stops on HTTP errors.
 
 Public discovery excludes Wikipedia. The NVIDIA research agent chooses tools as described below. Check factual material against the listed pages.
 

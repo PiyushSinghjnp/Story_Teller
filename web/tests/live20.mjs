@@ -1,12 +1,30 @@
 import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 assert.equal(process.env.KATHA_LIVE_CHECK, "yes");
-const pause = process.argv.includes("--pause");
+const supplied = process.argv.includes("--read-test-document");
+if (supplied)
+  assert(
+    process.env.KATHA_TEST_DOCUMENT,
+    "Provide an authorized Hindi test text for the 20-minute best-effort reading",
+  );
+const longFiction = process.argv.includes("--long-fiction");
+const uninterrupted =
+  supplied || longFiction || process.argv.includes("--uninterrupted");
+const spoken = process.argv.includes("--spoken");
+const pause = spoken || process.argv.includes("--pause");
+if (spoken)
+  assert(
+    process.env.KATHA_PAUSE_WAV && process.env.KATHA_RESUME_WAV,
+    "Provide spoken pause and resume WAV files",
+  );
 const ten = process.argv.includes("--ten");
 const questionTest = ten || process.argv.includes("--question");
 assert(!(questionTest && pause));
-const fiction = questionTest || pause || process.argv.includes("--fiction");
-const minutes = ten ? 10 : fiction ? 1 : 20;
+assert(!(uninterrupted && (questionTest || pause)));
+const fiction =
+  longFiction || questionTest || pause || process.argv.includes("--fiction");
+const minutes = supplied || longFiction ? 20 : ten ? 10 : fiction ? 1 : 20;
 const browser = await chromium.launch({ args: ["--mute-audio"] });
 const page = await browser.newPage();
 const api = (op, id) =>
@@ -24,9 +42,46 @@ const api = (op, id) =>
   );
 let device, job, started;
 const button = (name) => page.getByRole("button", { name, exact: true });
+// Feed a real utterance through the same capture node used by the browser.
+// Never send a synthetic transcript or inject a provider tool event.
+const speak = async (resume) => {
+  const path = resume
+    ? process.env.KATHA_RESUME_WAV
+    : process.env.KATHA_PAUSE_WAV;
+  await page.evaluate(
+    async ({ bytes, resume }) => {
+      const m = window.metrics;
+      const ctx = window.silent;
+      const src = ctx.createBufferSource();
+      src.buffer = await ctx.decodeAudioData(
+        Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)).buffer,
+      );
+      src.connect(window.micDest);
+      if (resume) {
+        m.stopMs = Math.round(m.last - m.question);
+        m.qCursor = [m.section, m.played];
+        m.resume = performance.now();
+      } else {
+        m.question = performance.now();
+        m.beforePause = m.story;
+        m.commandMs = Math.round(src.buffer.duration * 1000);
+      }
+      src.start();
+    },
+    { bytes: readFileSync(path).toString("base64"), resume },
+  );
+};
 const prompt = async (text) => {
   await button("Keyboard").click({ timeout: 4000 });
   await page.getByLabel("Message", { exact: true }).fill(text);
+  if (supplied) {
+    await page.getByText("Use my own text").click();
+    await page
+      .getByLabel("Story text", { exact: true })
+      .fill(readFileSync(process.env.KATHA_TEST_DOCUMENT, "utf8"));
+    await page.getByRole("checkbox", { name: /word for/ }).check();
+    await page.getByRole("checkbox", { name: /I accept/ }).check();
+  }
   await button("Send").click();
 };
 try {
@@ -43,6 +98,8 @@ try {
         mic: 0,
         underrun: 0,
         overrun: 0,
+        discontinuities: 0,
+        unsolicitedAudio: 0,
         turns: 0,
         events: [],
         pcm: 0,
@@ -58,6 +115,7 @@ try {
         await c.resume();
         const dest = c.createMediaStreamDestination(),
           src = c.createConstantSource();
+        window.micDest = dest;
         src.offset.value = 0;
         src.connect(dest);
         src.start();
@@ -83,6 +141,14 @@ try {
             if (d.job) m.job = d.job;
             if (d.job && d.state === "Preparing" && d.flush)
               m.accepted ??= performance.now();
+            if (d.starts?.length) {
+              m.playbackStarts = d.starts.length;
+              m.durationSeconds = d.durationSeconds;
+              m.sectionEnd = {};
+              m.base = d.base || 0;
+            }
+            if (d.storyEnded) m.drained = (m.drained || 0) + 1;
+            if (d.state === "Paused" && !m.question) m.unexpectedPause = true;
             if (d.delegated === true && m.question) m.delegated = true;
             if (
               d.pcm &&
@@ -111,8 +177,21 @@ try {
             if (d.turnEnd) m.turns++;
             if (d.pcm) {
               if (d.job) {
-                if (!m.pcm) log("first story PCM");
+                if (!m.pcm) {
+                  m.verifiedBeforeFirst = m.verified;
+                  log("first story PCM");
+                }
+                if (m.sectionEnd) {
+                  const expected = m.sectionEnd[d.section] ?? m.base;
+                  if (d.base !== expected) m.discontinuities++;
+                  m.sectionEnd[d.section] = expected + atob(d.pcm).length / 2;
+                  m.base = 0;
+                  if (d.section === minutes - 1)
+                    m.endSamples = m.sectionEnd[d.section];
+                }
                 m.pcm += atob(d.pcm).length / 48000;
+              } else if (m.pcm && !m.question && !m.drained) {
+                m.unsolicitedAudio++;
               } else if (!m.ack) {
                 m.ack = true;
                 log("first conversation PCM");
@@ -192,14 +271,21 @@ try {
     },
     { minutes, questionTest },
   );
-  await page.goto("http://localhost:9147");
+  const port = Number(process.env.KATHA_PORT || 9147);
+  assert(Number.isInteger(port) && port > 0 && port <= 65535);
+  await page.goto(
+    process.env.KATHA_PORT
+      ? "http://localhost:" + port
+      : "http://localhost:9147",
+  );
   await page.waitForFunction(
     () =>
       document.querySelector("button[aria-label=Settings]")?.disabled === false,
   );
   const p = await api("state");
   device = p.device;
-  console.log(p.voice, p.writer, p.limit, p.precise);
+  console.log(p.voice, p.writer, p.limit, p.precise, p.continuous);
+  if (uninterrupted) assert(p.continuous, "Choose Continuous playback");
   assert(p.google && p.nvidia && p.limit >= minutes && !p.precise);
   const before = new Set((await api("history")).map((x) => x[0]));
   await button("Start Live Voice Call").click();
@@ -208,13 +294,17 @@ try {
   });
   started = performance.now();
   await prompt(
-    ten
-      ? "मुझे दस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। शुरुआत में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
-      : questionTest
-        ? "मुझे एक मिनट की मौलिक कहानी हिंदी में सुनाओ। पहले वाक्य में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। कहानी का पूरा अंत हो।"
-        : fiction
-          ? "एक मिनट की मौलिक कहानी सुनाओ, सोने से पहले एक बच्चे और बादल की कहानी हिन्दी में।"
-          : "कथा, मुझे शिव पुराण से शिवलिंग की उत्पत्ति की पूरी कथा हिन्दी में बीस मिनट में सुनाओ, बिल्कुल एक अच्छे कथावाचक की तरह।",
+    supplied
+      ? "मेरा संलग्न दस्तावेज़ हिंदी में बीस मिनट में ज्यों का त्यों पढ़कर सुनाओ।"
+      : longFiction
+        ? "मुझे बीस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। मीरा पहाड़ पर बादलों के बीच एक बंद डाकघर की खिड़की खुली देखती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
+        : ten
+          ? "मुझे दस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। शुरुआत में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
+          : questionTest
+            ? "मुझे एक मिनट की मौलिक कहानी हिंदी में सुनाओ। पहले वाक्य में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। कहानी का पूरा अंत हो।"
+            : fiction
+              ? "एक मिनट की मौलिक कहानी सुनाओ, सोने से पहले एक बच्चे और बादल की कहानी हिन्दी में।"
+              : "कथा, मुझे शिव पुराण से शिवलिंग की उत्पत्ति की पूरी कथा हिन्दी में बीस मिनट में सुनाओ, बिल्कुल एक अच्छे कथावाचक की तरह।",
   );
   let question = 0,
     answer = 0,
@@ -223,7 +313,8 @@ try {
     failed = false,
     requestedRecovery = false;
   const elapsed = () => Math.floor((performance.now() - started) / 1000);
-  while (elapsed() < minutes * 70 + 150) {
+  const prepareBudget = p.continuous ? minutes * 130 + 480 : 160;
+  while (elapsed() < minutes * 70 + prepareBudget) {
     await page.waitForTimeout(250);
     const m = await page.evaluate(() => ({
       ...window.metrics,
@@ -257,13 +348,18 @@ try {
       lastReport = elapsed();
     }
     if (
+      (!p.continuous || m.drained === 1) &&
       m.endSamples &&
       m.current === minutes - 1 &&
       m.offset >= m.endSamples - 1200 &&
       m.gap > 1.5
     )
       break;
-    if (m.gap > 100 || (!m.story && elapsed() > 160)) {
+    if (
+      m.unexpectedPause ||
+      m.gap > 100 ||
+      (!m.story && elapsed() > prepareBudget)
+    ) {
       failed = true;
       console.error("Narration stalled", {
         elapsed: elapsed(),
@@ -276,10 +372,12 @@ try {
     if (!(await button("End call").isVisible()))
       throw Error("Call ended early");
     if (pause && !question && m.story >= 12) {
-      await prompt("थोड़ा रुको।");
+      if (spoken) await speak(false);
+      else await prompt("थोड़ा रुको।");
       question = elapsed();
       answer = m.other;
     } else if (
+      !uninterrupted &&
       (questionTest || !fiction) &&
       !question &&
       m.story >= (minutes === 1 ? 12 : 300)
@@ -301,8 +399,10 @@ try {
       m.story
     ) {
       resumed = true;
-      await prompt("Okay, अब जहाँ रुके थे वहीं से continue करो।");
+      if (spoken) await speak(true);
+      else await prompt("Okay, अब जहाँ रुके थे वहीं से continue करो।");
     } else if (
+      !uninterrupted &&
       !requestedRecovery &&
       !failed &&
       m.story &&
@@ -318,7 +418,7 @@ try {
     const sources = await api("sources", job);
     const rows = sources.map(([, s]) => JSON.parse(s));
     const text = rows
-      .flatMap((x) => x.sources.map((s) => s.evidence))
+      .flatMap((x) => (x.sources ?? []).map((s) => s.evidence))
       .join(" ")
       .toLowerCase();
     console.log(
@@ -332,6 +432,14 @@ try {
         worship: /worship|puja|pūj|venerat|पूज|अर्चन|उपासना/.test(text),
       }),
     );
+    if (supplied) {
+      const recovered = rows.map((r) => r.sources[0].evidence).join("");
+      assert(
+        recovered ===
+          readFileSync(process.env.KATHA_TEST_DOCUMENT, "utf8").trim(),
+        "Reading does not match supplied test text",
+      );
+    }
     if (fiction) assert(!text);
   }
   const summary = await page.evaluate(() => {
@@ -359,6 +467,15 @@ try {
       answered,
     } = window.metrics;
     return {
+      stopMs: window.metrics.stopMs,
+      commandMs: window.metrics.commandMs,
+      verifiedBeforeFirst: window.metrics.verifiedBeforeFirst,
+      drained: window.metrics.drained,
+      playbackStarts: window.metrics.playbackStarts,
+      durationSeconds: window.metrics.durationSeconds,
+      discontinuities: window.metrics.discontinuities,
+      unsolicitedAudio: window.metrics.unsolicitedAudio,
+      unexpectedPause: window.metrics.unexpectedPause,
       firstMs,
       ackMs,
       maxGapMs,
@@ -380,40 +497,107 @@ try {
       overrun,
     };
   });
+  const saved = (await api("history")).find((x) => x[0] === job);
   console.log("end", elapsed(), {
+    savedSection: saved?.[3],
+    savedOffset: saved?.[4],
     question,
     resumed,
     requestedRecovery,
     answerTurns: await page.evaluate(() => window.metrics.answerTurns),
     ...summary,
   });
-  if (
-    failed ||
-    ((!fiction || pause || questionTest) &&
-      (!resumed ||
-        (!pause && !summary.answered) ||
-        (questionTest &&
-          (!summary.delegated ||
-            (await page.evaluate(() => window.metrics.answerTurns)) !== 1)) ||
-        !summary.rCursor ||
-        summary.qCursor[0] !== summary.rCursor[0] ||
-        Math.abs(summary.rCursor[1] - summary.qCursor[1]) > 12000)) ||
-    summary.sections.length !== minutes ||
-    summary.ends !== 1 ||
-    summary.offset < summary.endSamples - 1200 ||
-    requestedRecovery ||
-    summary.story < minutes * 54 ||
-    summary.story > minutes * 66 ||
-    summary.unverified ||
-    summary.verified < minutes ||
-    summary.maxGapMs > 150 ||
-    !Number.isFinite(summary.ackMs) ||
-    summary.ackMs >= 2000 ||
-    summary.firstMs >= 15000
-  ) {
-    console.error(
-      "Incomplete story or timing, interruption, or verification target missed.",
+  const issues = [];
+  const check = (ok, message) => {
+    if (!ok) issues.push(message);
+  };
+  check(!failed, "Provider or playback stalled");
+  if (p.continuous) {
+    check(
+      summary.playbackStarts === minutes &&
+        summary.verifiedBeforeFirst === minutes,
+      "Playback started before the full recording was verified",
     );
+    check(
+      summary.drained === 1 && !summary.unexpectedPause,
+      "Unexpected pause or missing final playback acknowledgement",
+    );
+    check(
+      !summary.underrun && !summary.overrun,
+      "Audio buffer exhausted or overfilled",
+    );
+    check(!summary.discontinuities, "A packet skipped or repeated samples");
+    check(
+      !summary.unsolicitedAudio,
+      "An unsolicited reply interrupted playback",
+    );
+    check(
+      saved?.[3] === minutes - 1 &&
+        Math.abs(saved?.[4] - summary.endSamples) <= 1,
+      "Saved position missed the final sample",
+    );
+    if (uninterrupted) {
+      check(
+        Math.abs(summary.story - summary.durationSeconds) < 0.04,
+        "Rendered duration differs from the prepared recording",
+      );
+    }
+  }
+  if (!uninterrupted && (!fiction || pause || questionTest)) {
+    check(
+      resumed && (pause || summary.answered),
+      "No resume or missing answer",
+    );
+    if (questionTest)
+      check(
+        summary.delegated &&
+          (await page.evaluate(() => window.metrics.answerTurns)) === 1,
+        "Expected one answer based on heard material",
+      );
+    check(
+      summary.rCursor &&
+        summary.qCursor &&
+        summary.qCursor[0] === summary.rCursor[0] &&
+        Math.abs(summary.rCursor[1] - summary.qCursor[1]) <= 12000,
+      "Resume missed the interruption position",
+    );
+  }
+  if (spoken)
+    check(
+      Number.isFinite(summary.stopMs) &&
+        summary.stopMs <= summary.commandMs + 3000,
+      "Spoken pause was missed or too slow",
+    );
+  check(
+    summary.sections.length === minutes &&
+      summary.sections.every((n, i) => n === i),
+    "Sections are missing or out of order",
+  );
+  check(
+    summary.ends === 1 && summary.offset >= summary.endSamples - 1200,
+    "Playback did not reach exactly one ending",
+  );
+  check(!requestedRecovery, "A manual continuation was needed");
+  check(
+    summary.story >= minutes * 54 && summary.story <= minutes * 66,
+    "Duration missed the ten percent tolerance",
+  );
+  check(
+    !summary.unverified && summary.verified >= minutes,
+    "Transcript verification failed",
+  );
+  check(summary.maxGapMs <= 150, "Playback gap exceeded 150 ms");
+  check(
+    Number.isFinite(summary.ackMs) && summary.ackMs < 2000,
+    "Spoken acknowledgement missed the two-second target",
+  );
+  if (!p.continuous)
+    check(
+      summary.firstMs < 15000,
+      "First narration missed the fifteen-second target",
+    );
+  if (issues.length) {
+    console.error("Live checks failed", issues);
     process.exitCode = 1;
   }
 } finally {

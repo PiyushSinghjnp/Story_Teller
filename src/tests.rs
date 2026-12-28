@@ -342,6 +342,8 @@ async fn evidence_live() {
             .timeout(Duration::from_secs(45))
             .build()
             .unwrap(),
+        port: 9147,
+        failures: Default::default(),
         pair: Default::default(),
         remote: String::new(),
         call: Arc::new(tokio::sync::Semaphore::new(1)),

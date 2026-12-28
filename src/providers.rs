@@ -96,6 +96,24 @@ pub async fn catalog(c: &Client, key: &str) -> Result<Vec<String>, String> {
     }
     Err("Too many pages".into())
 }
+pub async fn check_key(c: &Client, key: &str, writer: &str) -> Result<Value, String> {
+    let models = catalog(c, key).await?;
+    let model = [
+        writer,
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "minimaxai/minimax-m3.1-flash",
+        "meta/llama-3.1-8b-instruct",
+    ]
+    .into_iter()
+    .find(|id| !id.is_empty() && models.iter().any(|m| m == id))
+    .ok_or("No supported chat model available for the credential check")?;
+    match chat(c, key, model, "Respond with OK", json!("test"), 1).await {
+        Ok(_) => (),
+        Err(e) if e == TRUNCATED => (),
+        Err(e) => return Err(e),
+    }
+    Ok(json!({"models":models,"checked":model}))
+}
 pub async fn chat(
     c: &Client,
     key: &str,
@@ -106,6 +124,41 @@ pub async fn chat(
 ) -> Result<String, String> {
     completion(c, key, model, instruction, data, max, false).await
 }
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_WRITER: fn(&str,&Value)->String;
+}
+fn throttle_delay(attempt: usize, reason: &str, header: Option<&str>) -> Option<Duration> {
+    let default = *[12u64, 48].get(attempt)?;
+    if !reason.starts_with("Rate limit or quota (429)") {
+        return None;
+    }
+    let seconds = match header {
+        None => default,
+        Some(value) => value.trim().parse::<u64>().ok()?.max(1),
+    };
+    (seconds <= 60).then(|| Duration::from_secs(seconds))
+}
+
+#[test]
+fn throttle_is_bounded_and_does_not_retry_explicit_quota() {
+    let rate = classify(429, "");
+    assert_eq!(
+        throttle_delay(0, &rate, None),
+        Some(Duration::from_secs(12))
+    );
+    assert_eq!(
+        throttle_delay(1, &rate, Some("34")),
+        Some(Duration::from_secs(34))
+    );
+    assert_eq!(throttle_delay(2, &rate, None), None);
+    assert_eq!(throttle_delay(0, &rate, Some("120")), None);
+    assert_eq!(
+        throttle_delay(0, &classify(429, "insufficient_quota"), None),
+        None
+    );
+}
+
 async fn completion(
     c: &Client,
     key: &str,
@@ -115,6 +168,10 @@ async fn completion(
     max: u32,
     structured_output: bool,
 ) -> Result<String, String> {
+    #[cfg(test)]
+    if let Ok(s) = TEST_WRITER.try_with(|reply| reply(instruction, &data)) {
+        return Ok(s);
+    }
     let mut body = json!({"model":model,"messages":[{"role":"system","content":instruction},{"role":"user","content":data.to_string()}],"max_tokens":max,"stream":true});
     // Only this model has been checked for the NIM thinking_mode parameter.
     if model.eq_ignore_ascii_case("minimaxai/minimax-m3.1-flash") {
@@ -126,20 +183,37 @@ async fn completion(
             body["response_format"] = json!({"type":"json_object"});
         }
     }
-    let mut r = c
-        .post("https://integrate.api.nvidia.com/v1/chat/completions")
-        .timeout(Duration::from_secs(115))
-        .bearer_auth(key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "NVIDIA timed out waiting for response"
-            } else {
-                "NVIDIA connection failed"
-            }
-        })?;
+    let mut attempt = 0;
+    let mut r = loop {
+        let response = c
+            .post("https://integrate.api.nvidia.com/v1/chat/completions")
+            .timeout(Duration::from_secs(if max > 4096 { 300 } else { 115 }))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "NVIDIA timed out waiting for response"
+                } else {
+                    "NVIDIA connection failed"
+                }
+            })?;
+        if response.status().as_u16() != 429 || max == 1 {
+            break response;
+        }
+        // Retry only a rejected request. Never restart an accepted stream.
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .map(|h| h.to_str().unwrap_or_default().to_owned());
+        let reason = read_json(response).await.unwrap_err();
+        let Some(delay) = throttle_delay(attempt, &reason, retry.as_deref()) else {
+            return Err(reason);
+        };
+        attempt += 1;
+        tokio::time::sleep(delay).await;
+    };
     if r.status().is_success()
         && r.headers()
             .get("content-type")
@@ -169,9 +243,18 @@ async fn completion(
                 buf.drain(..=pos);
             }
         }
+        if accumulate(
+            std::str::from_utf8(&buf).map_err(|_| "Invalid NVIDIA stream")?,
+            &mut answer,
+        )? {
+            return nonempty(answer);
+        }
         return Err("Incomplete NVIDIA response".into());
     }
     let r = read_json(r).await?;
+    if r["choices"][0]["finish_reason"] == "content_filter" {
+        return Err("NVIDIA filtered the response".into());
+    }
     if r["choices"][0]["finish_reason"] == "length" {
         return Err(TRUNCATED.into());
     }
@@ -181,7 +264,7 @@ async fn completion(
         .map(String::from)
         .ok_or("No text returned".into())
 }
-const TRUNCATED: &str = "NVIDIA output limit reached";
+pub(crate) const TRUNCATED: &str = "NVIDIA output limit reached";
 async fn on_truncation<F, Fut>(mut request: F) -> Result<String, String>
 where
     F: FnMut(bool) -> Fut,
@@ -264,12 +347,14 @@ pub async fn structured(c: &Client, k: &str, m: &str, i: &str, d: Value) -> Resu
         )
     })
     .await?;
-    let text = s
-        .trim()
-        .trim_start_matches("```json")
-        .trim_matches('`')
-        .trim();
-    serde_json::from_str(text).map_err(|_| "Writer returned invalid structure".into())
+    parse_object(&s)
+}
+pub(crate) fn parse_object(s: &str) -> Result<Value, String> {
+    let invalid = "Writer returned invalid structure";
+    let start = s.find('{').ok_or(invalid)?;
+    let end = s.rfind('}').ok_or(invalid)?;
+    let text = s.get(start..=end).ok_or(invalid)?;
+    serde_json::from_str(text).map_err(|_| invalid.into())
 }
 fn accumulate(line: &str, answer: &mut String) -> Result<bool, String> {
     let Some(data) = line.strip_prefix("data:") else {
@@ -290,7 +375,12 @@ fn accumulate(line: &str, answer: &mut String) -> Result<bool, String> {
     if choice["finish_reason"] == "length" {
         return Err(TRUNCATED.into());
     }
-    Ok(choice["finish_reason"] == "stop")
+    match choice["finish_reason"].as_str() {
+        Some("stop" | "eos" | "end_turn") => Ok(true),
+        Some("content_filter") => Err("NVIDIA filtered the response".into()),
+        Some(_) => Err("Unexpected NVIDIA finish reason".into()),
+        None => Ok(false),
+    }
 }
 fn nonempty(s: String) -> Result<String, String> {
     if s.trim().is_empty() {
@@ -318,4 +408,18 @@ fn streamed_answer() {
     );
     assert_eq!(s, "उत्तर");
     assert!(accumulate("data: broken", &mut s).is_err());
+    assert!(accumulate(r#"data: {"choices":[{"finish_reason":"eos"}]}"#, &mut s).unwrap());
+    assert!(
+        accumulate(
+            r#"data: {"choices":[{"finish_reason":"content_filter"}]}"#,
+            &mut s
+        )
+        .is_err()
+    );
+    assert!(accumulate("data: [DONE]", &mut s).unwrap());
+    assert_eq!(
+        parse_object("Answer: ```JSON\n{\"test\":1}\n``` done").unwrap()["test"],
+        1
+    );
+    assert!(parse_object("{} {}").is_err());
 }

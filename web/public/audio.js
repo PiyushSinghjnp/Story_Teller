@@ -8,6 +8,8 @@ class Duplex extends AudioWorkletProcessor {
     this.gain = 1;
     this.muted = true;
     this.q = [];
+    this.story = null;
+    this.lastSeq = 0;
     this.size = 0;
     this.pos = 0;
     this.ref = new Float32Array(8192);
@@ -23,10 +25,20 @@ class Duplex extends AudioWorkletProcessor {
     this.floor = 0.002;
     this.reset();
     this.port.onmessage = ({ data: d }) => {
-      if (d.resetSequence) this.rejected = -1;
+      if (d.resetSequence) {
+        this.rejected = -1;
+        this.lastSeq = 0;
+        this.clear();
+      }
       if (d.flush) {
         this.report();
         this.clear();
+        if (Number.isInteger(d.minGen))
+          this.rejected = Math.max(this.rejected, d.minGen - 1);
+      }
+      if (d.turnEnd && d.seq === this.lastSeq) {
+        this.replyOpen = false;
+        if (this.story && !this.q.length) this.resumeStory();
       }
       if (d.route) {
         this.ref.fill(0);
@@ -46,8 +58,47 @@ class Duplex extends AudioWorkletProcessor {
         this.floorFrames = 0;
         this.reset();
       }
-      if (d.samples) {
-        if (d.gen <= this.rejected) return;
+      if (d.samples?.length) {
+        if (
+          d.gen <= this.rejected ||
+          (d.seq !== undefined && d.seq <= this.lastSeq)
+        )
+          return;
+        if (d.seq !== undefined) this.lastSeq = d.seq;
+        // Build one key per packet instead of allocating on every audio sample.
+        d.key = d.gen + "/" + d.job + "/" + d.section;
+        if (this.size + d.samples.length > 24000 * 125) {
+          this.port.postMessage({ event: "overrun" });
+          return;
+        }
+        // A reply has its own sample clock. Save narration only for an
+        // uninterrupted handoff. An explicit cut invalidates both lanes.
+        if (d.liveReply) this.replyOpen = true;
+        if (!d.job && this.q[0]?.job) {
+          this.report();
+          this.story = {
+            q: this.q,
+            pos: this.pos,
+            key: this.key,
+            gen: this.gen,
+            job: this.job,
+            section: this.section,
+            base: this.base,
+            played: this.played,
+            wait: this.wait,
+            stream: this.stream,
+            continuous: this.continuous,
+          };
+          this.q = [];
+          this.key = "";
+          this.pos = this.wait = 0;
+        }
+        if (d.job && (this.replyOpen || (this.q.length && !this.q[0].job))) {
+          this.story ??= { q: [], pos: 0, key: "", wait: 0 };
+          this.story.q.push(d);
+          this.size += d.samples.length;
+          return;
+        }
         if (!this.q.length && d.stream)
           this.wait = Math.ceil(
             sampleRate *
@@ -58,10 +109,6 @@ class Duplex extends AudioWorkletProcessor {
                   : 0.05),
           );
         this.gap = 0;
-        if (this.size + d.samples.length > 24000 * 125) {
-          this.port.postMessage({ event: "overrun" });
-          return;
-        }
         this.q.push(d);
         this.size += d.samples.length;
       }
@@ -77,8 +124,15 @@ class Duplex extends AudioWorkletProcessor {
     this.refsum = 0;
     this.near = 0;
   }
+  resumeStory() {
+    Object.assign(this, this.story);
+    this.story = null;
+    this.port.postMessage({ replyDrained: true });
+  }
   clear() {
+    this.replyOpen = false;
     this.q = [];
+    this.story = null;
     this.size = 0;
     this.pos = 0;
     this.gain = 1;
@@ -89,6 +143,7 @@ class Duplex extends AudioWorkletProcessor {
     this.active = false;
     this.key = "";
     this.job = "";
+    this.continuous = false;
     this.near = 0;
   }
   // Match 4-sample box-filtered waveforms first, then refine at 16 kHz.
@@ -222,11 +277,17 @@ class Duplex extends AudioWorkletProcessor {
       : Math.max(0, this.near - 2);
     // Once the listener has taken the floor, keep new output queued through
     // clause pauses. Keep transmitting each input frame exactly once.
-    if (this.floorFrames > 0)
+    // A prepared story is controlled by recognized commands. Keep echo
+    // cancellation and mic transport active without cutting on room noise.
+    const controlled =
+      this.q[0]?.continuous || (this.continuous && this.gap > 0);
+    if (controlled) this.floorFrames = 0;
+    else if (this.floorFrames > 0)
       this.floorFrames = speech ? 40 : this.floorFrames - 1;
     else if ((!this.key || (!this.size && !this.gap)) && this.near >= 5)
       this.floorFrames = 40;
     if (
+      !controlled &&
       !this.floorFrames &&
       this.key &&
       this.near >= 7 &&
@@ -235,7 +296,11 @@ class Duplex extends AudioWorkletProcessor {
       const gen = this.gen;
       this.report();
       // A second passage can already be queued when speech starts.
-      this.rejected = Math.max(gen, this.q.at(-1)?.gen ?? gen);
+      this.rejected = Math.max(
+        gen,
+        this.q.at(-1)?.gen ?? gen,
+        this.story?.q.at(-1)?.gen ?? gen,
+      );
       this.floorFrames = 40;
       this.clear();
       this.port.postMessage({ cut: true, gen });
@@ -276,12 +341,13 @@ class Duplex extends AudioWorkletProcessor {
         this.wait = Math.max(0, this.wait - 1);
       else if (this.q.length) {
         const p = this.q[0],
-          key = p.gen + "/" + p.job + "/" + p.section;
+          key = p.key;
         if (this.key !== key) {
           this.report();
           this.key = key;
           this.gen = p.gen;
           this.stream = p.stream;
+          this.continuous = p.continuous;
           this.job = p.job;
           this.section = p.section;
           this.base = p.base || 0;
@@ -290,7 +356,8 @@ class Duplex extends AudioWorkletProcessor {
         const i = Math.floor(this.pos),
           a = p.samples[i],
           b = p.samples[i + 1] ?? this.q[1]?.samples[0] ?? a;
-        this.gain += ((this.near >= 2 ? 0.18 : 1) - this.gain) * 0.006;
+        this.gain +=
+          ((!this.continuous && this.near >= 2 ? 0.18 : 1) - this.gain) * 0.006;
         y = ((a + (b - a) * (this.pos - i)) / 32768) * this.gain;
         const step = 24000 / sampleRate;
         this.pos += step;
@@ -317,9 +384,19 @@ class Duplex extends AudioWorkletProcessor {
           this.q.shift();
           if (!this.q.length) {
             this.report();
-            this.port.postMessage({ drained: true });
-            this.size = 0;
-            this.gap = this.stream ? Math.floor(sampleRate * 0.25) : 0;
+            if (this.story) {
+              if (!this.replyOpen) this.resumeStory();
+            } else {
+              this.port.postMessage({
+                drained: true,
+                seq: this.lastSeq,
+                gen: this.gen,
+                job: this.job,
+                lastSample: Math.round(this.played),
+              });
+              this.size = 0;
+              this.gap = this.stream ? Math.floor(sampleRate * 0.25) : 0;
+            }
           }
         }
       }

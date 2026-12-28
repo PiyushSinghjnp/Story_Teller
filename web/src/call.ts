@@ -23,6 +23,21 @@ export class Call {
   captureVersion = 0;
   ready = false;
   drainTimer = 0;
+  endSeq?: number;
+  drainedSeq?: number;
+  continuous = false;
+  pausing = false;
+  private recording?: { job: string; voice: string; ratio: number };
+  private buffered?: {
+    section: number;
+    offset: number;
+    gen: number;
+    seq: number;
+  };
+  private queued = 0;
+  private rejoining = false;
+  private preparingJob = "";
+  private pausedStory = false;
   generating = false;
   preparing = false;
   renderingStory = false;
@@ -34,7 +49,15 @@ export class Call {
   timer = 0;
   base = 0;
   sectionStarts = new Map<string, number>();
-  cursor?: { job: string; section: number; played: number; gen: number };
+  ack = 0;
+  cursor?: {
+    job: string;
+    section: number;
+    played: number;
+    gen: number;
+    base: number;
+    ack: number;
+  };
   constructor(
     public update: (data: Record<string, unknown>) => void,
     public resume = "",
@@ -43,6 +66,19 @@ export class Call {
   ) {}
   send(data: unknown) {
     if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(data));
+  }
+  pauseStory() {
+    this.pausing = true;
+    this.pausedStory = true;
+    if (this.rejoining) {
+      // Pause locally now and acknowledge it as soon as the socket is back.
+      this.node?.port.postMessage({ flush: true });
+      this.update({ state: "Paused", notice: "" });
+      return;
+    }
+    this.send({ pause: true, cursor: this.cursor });
+    this.flush();
+    this.update({ state: "Paused", notice: "" });
   }
   async start() {
     try {
@@ -102,14 +138,19 @@ export class Call {
             this.first = false;
             this.send({ event: "first played" });
           }
+          if (d.gen < this.min) return;
           this.renderingStory = !!d.job;
           if (d.job) {
+            if (this.continuous)
+              this.queued = Math.max(0, Math.floor(d.queued || 0));
             if (prior && d.gen < prior.gen) return;
             this.cursor = {
               job: d.job,
               section: d.section,
               played,
               gen: d.gen,
+              base: d.base ?? 0,
+              ack: ++this.ack,
             };
             if (!same || performance.now() - this.last > 250) {
               this.save();
@@ -118,36 +159,72 @@ export class Call {
                   (this.sectionStarts.get(d.job + "/" + d.section) ??
                     d.section * 60) +
                   played / 24000,
+                ...(this.continuous
+                  ? { title: "Section " + (d.section + 1) }
+                  : {}),
               });
             }
           }
         }
+        if (d.replyDrained) {
+          this.renderingStory = true;
+          this.update({ state: "Narrating" });
+        }
         if (d.drained) {
           clearTimeout(this.drainTimer);
-          this.drainTimer = window.setTimeout(() => {
-            if (this.ended) return;
-            this.save();
-            this.renderingStory = false;
-            if (this.generating) this.send({ event: "underrun" });
-            this.update({
-              state: this.preparing
-                ? "Preparing"
-                : this.muted
-                  ? "Muted"
-                  : "Listening",
-            });
-            if (this.test && !this.generating) this.stop("Voice sample ended");
-          }, 100);
+          this.drainTimer = window.setTimeout(
+            () => {
+              if (this.ended || d.seq !== this.seq || d.gen < this.min) return;
+              if (
+                d.job &&
+                this.cursor &&
+                this.cursor.job === d.job &&
+                this.cursor.gen === d.gen
+              ) {
+                // The final sample has cleared the device buffer. Undo the
+                // latency deduction on the last periodic cursor report.
+                this.cursor.played = Math.max(this.cursor.played, d.lastSample);
+                this.cursor.ack = ++this.ack;
+                this.drainedSeq = d.seq;
+                this.completePlayback();
+              }
+              this.save();
+              this.renderingStory = false;
+              if (this.generating) this.send({ event: "underrun" });
+              this.update({
+                state: this.pausedStory
+                  ? "Paused"
+                  : this.preparing
+                    ? "Preparing"
+                    : this.muted
+                      ? "Muted"
+                      : "Listening",
+              });
+              if (this.test && !this.generating)
+                this.stop("Voice sample ended");
+            },
+            Math.max(
+              100,
+              1000 * (this.ctx.outputLatency || this.ctx.baseLatency || 0),
+            ),
+          );
         }
       };
       if (!this.test) await this.unmute();
       if (this.ended) return;
       this.ctx.onstatechange = () => {
         if (!this.ended && this.ctx.state !== "running") {
+          this.send({
+            cut: true,
+            suspended: true,
+            cursor: this.cursor,
+            generating: this.generating,
+          });
+          this.flush();
           this.mute();
           this.update({
             state: "Paused",
-            notice: "Audio suspended. Tap unmute to recover.",
+            notice: "Audio suspended. Tap unmute, then ask to resume.",
           });
           void api("audio", "", "suspended").catch(() => {});
         }
@@ -203,7 +280,15 @@ export class Call {
     this.send({ mute: false });
     this.update({
       muted: false,
-      state: this.ready ? "Listening" : "Connecting",
+      state: this.renderingStory
+        ? "Narrating"
+        : this.pausedStory
+          ? "Paused"
+          : this.preparing
+            ? "Preparing"
+            : this.ready
+              ? "Listening"
+              : "Connecting",
     });
   }
   mute() {
@@ -215,7 +300,16 @@ export class Call {
     this.source = undefined;
     this.node?.port.postMessage({ mute: true });
     this.send({ mute: true });
-    this.update({ muted: true, state: "Muted" });
+    this.update({
+      muted: true,
+      state: this.renderingStory
+        ? "Narrating"
+        : this.pausedStory
+          ? "Paused"
+          : this.preparing
+            ? "Preparing"
+            : "Muted",
+    });
   }
   connect() {
     if (this.ended) return;
@@ -226,20 +320,67 @@ export class Call {
     ws.onmessage = (e) => {
       if (this.ended || this.ws !== ws) return;
       const d = JSON.parse(e.data);
-      if (d.error) {
-        this.stop(d.error);
+      if (d.detached) {
+        this.min = -1;
+        this.seq = 0;
+        this.flush();
+        this.node?.port.postMessage({ resetSequence: true });
+        this.cursor = undefined;
+        this.pausing = false;
+      }
+      if (d.attached) {
+        this.rejoining = false;
+        this.tries = 0;
+        if (this.pausing) {
+          this.pauseStory();
+          return;
+        }
+      }
+      if (d.error || d.callEnded) {
+        this.stop(d.error || d.notice);
         return;
       }
       if (d.flush && d.gen !== undefined && d.gen < this.min) return;
+      if (d.voiceOffline) this.ready = false;
+      if (d.state === "Paused") this.pausedStory = true;
+      if (d.state === "Preparing" || d.storyEnded || (d.pcm && d.job))
+        this.pausedStory = false;
+      if (d.flush) {
+        this.pausing = false;
+        if (d.working === false && d.notice === undefined) d.notice = "";
+        this.base = 0;
+        this.min = Math.max(this.min, d.gen ?? -1);
+        this.flush();
+      }
       if (d.preparing !== undefined) {
         this.preparing = d.preparing;
         if (d.preparing && !this.renderingStory) d.state = "Preparing";
       }
-      if (d.flush) {
-        if (d.working === false && d.notice === undefined) d.notice = "";
-        this.base = 0;
-        this.flush();
-        this.min = Math.max(this.min, d.gen ?? -1);
+      if (d.continuous && d.job && d.state === "Preparing") {
+        this.preparingJob = d.job;
+        d.storyEnded = false;
+      }
+      if (
+        d.state === "Paused" ||
+        (d.preparing === false && d.state === "Listening")
+      )
+        this.preparingJob = "";
+      if (d.starts?.length && d.job) {
+        this.recording = { job: d.job, voice: d.voice, ratio: d.ratio };
+        this.preparingJob = "";
+        this.continuous = true;
+        d.storyEnded = false;
+        d.minutes = d.starts.length;
+        d.wpm = null;
+        d.recordingSection = null;
+        d.starts.forEach((pos: number, n: number) =>
+          this.sectionStarts.set(d.job + "/" + n, pos),
+        );
+      }
+      if (d.endOfStory !== undefined) {
+        this.generating = false;
+        this.endSeq = d.endOfStory;
+        this.completePlayback();
       }
       if (d.state === "Reconnecting") {
         this.seq = 0;
@@ -259,16 +400,45 @@ export class Call {
             12000,
           );
         }
-        if (this.resume) {
+        if (
+          this.rejoining &&
+          this.buffered &&
+          this.recording &&
+          this.ctx.state === "running"
+        ) {
+          this.send({
+            continueCache: {
+              ...this.recording,
+              ...this.buffered,
+              queued: this.queued,
+            },
+            cursor: this.cursor,
+          });
+          return;
+        }
+        if (this.resume && this.ctx.state === "running") {
           this.send({ resume: this.resume, bookmark: this.mark });
           this.resume = "";
         }
       }
+      if (this.ctx.state !== "running") return;
       if (d.startSeconds !== undefined && d.job)
         this.sectionStarts.set(d.job + "/" + d.startSection, d.startSeconds);
-      if (d.base !== undefined) this.base = d.base;
-      if (d.pcm) {
-        if (d.gen < this.min || d.seq <= this.seq) return;
+      if (
+        d.pcm !== undefined &&
+        (this.pausing || d.gen < this.min || d.seq <= this.seq)
+      )
+        return;
+      if (d.base !== undefined && d.pcm === undefined) this.base = d.base;
+      if (d.pcm !== undefined) {
+        if (typeof d.pcm !== "string" || !d.pcm) return;
+        let raw: string;
+        try {
+          raw = atob(d.pcm);
+        } catch {
+          return;
+        }
+        if (!raw.length || raw.length % 2) return;
         clearTimeout(this.drainTimer);
         this.seq = d.seq;
         this.generating = true;
@@ -277,57 +447,102 @@ export class Call {
           this.update({ notice: "" });
         }
         const samples = new Int16Array(
-          Uint8Array.from(atob(d.pcm), (x) => x.charCodeAt(0)).buffer,
+          Uint8Array.from(raw, (x) => x.charCodeAt(0)).buffer,
         );
+        if (d.continuous && this.recording?.job === d.job) {
+          this.buffered = {
+            section: d.section,
+            offset: (d.base ?? this.base) + samples.length,
+            gen: d.gen,
+            seq: d.seq,
+          };
+        }
         this.node?.port.postMessage(
           {
             samples,
+            seq: d.seq,
             gen: d.gen,
             stream: true,
             liveStory: !!d.job && !d.cached,
+            continuous: !!d.continuous,
+            liveReply: !d.job,
             section: d.section,
             job: d.job,
-            base: this.base,
+            base: d.base ?? this.base,
           },
           [samples.buffer],
         );
-        this.base = 0;
+        if (d.job) this.base = 0;
         this.update({ state: d.job ? "Narrating" : "Answering" });
         return;
       }
-      if (d.turnEnd) this.generating = false;
-      if (d.verified !== undefined)
+      if (d.turnEnd) {
+        this.generating = false;
+        this.node?.port.postMessage({ turnEnd: true, seq: this.seq });
+      }
+      if (d.verified !== undefined && !d.continuous)
         this.update({
           notice: d.verified
             ? "Transcript matched · approximate timing"
             : "Reading unverified · section recovery only",
         });
-      this.update(d);
+      if (!this.rejoining || !d.state) this.update(d);
     };
     ws.onclose = () => {
+      if (this.ws !== ws || this.ended) return;
       this.ready = false;
-      if (this.renderingStory && this.cursor && !this.ended) {
-        this.resume = this.cursor.job;
-        this.mark = false;
-      }
-      this.flush();
-      if (this.ended) return;
+      this.rejoining = !!(
+        this.continuous &&
+        this.recording &&
+        this.buffered &&
+        this.ctx.state === "running"
+      );
       if (this.tries++ < 3 && !this.test) {
-        this.seq = 0;
-        this.cursor = undefined;
-        this.min = -1;
-        this.node?.port.postMessage({ resetSequence: true });
-        this.min = -1;
-        this.update({
-          state: "Reconnecting",
-          notice: "Disconnected. Conversation context may be lost.",
-        });
+        if (this.rejoining) {
+          // Retain the exact worklet position and all accepted packets.
+          this.endSeq = undefined;
+          this.update({
+            voiceOffline: true,
+            notice: "Reconnecting. Playing buffered audio.",
+          });
+        } else {
+          if ((this.renderingStory && this.cursor) || this.preparingJob) {
+            this.resume = this.preparingJob || this.cursor!.job;
+            this.mark = false;
+          }
+          this.flush();
+          this.seq = 0;
+          this.cursor = undefined;
+          this.node?.port.postMessage({ resetSequence: true });
+          this.min = -1;
+          this.update({
+            state: "Reconnecting",
+            notice: "Disconnected. Conversation context may be lost.",
+          });
+        }
         setTimeout(
           () => this.connect(),
           600 * 2 ** this.tries + Math.random() * 300,
         );
       } else this.stop("Disconnected. Check pairing and network.");
     };
+  }
+  completePlayback() {
+    if (
+      this.endSeq === undefined ||
+      this.endSeq !== this.drainedSeq ||
+      !this.cursor
+    )
+      return;
+    this.send({ ...this.cursor, drained: this.endSeq });
+    this.endSeq = undefined;
+    this.continuous = false;
+    this.update({
+      position:
+        (this.sectionStarts.get(this.cursor.job + "/" + this.cursor.section) ??
+          this.cursor.section * 60) +
+        this.cursor.played / 24000,
+    });
   }
   save() {
     this.last = performance.now();
@@ -336,7 +551,12 @@ export class Call {
   flush() {
     clearTimeout(this.drainTimer);
     this.save();
-    this.node?.port.postMessage({ flush: true });
+    this.node?.port.postMessage({ flush: true, minGen: this.min });
+    this.continuous = this.rejoining = false;
+    this.recording = this.buffered = undefined;
+    this.queued = 0;
+    this.preparingJob = "";
+    this.endSeq = this.drainedSeq = undefined;
     this.generating = false;
     this.preparing = false;
     this.renderingStory = false;

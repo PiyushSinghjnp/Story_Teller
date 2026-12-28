@@ -4,23 +4,29 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const dir = mkdtempSync(join(tmpdir(), "katha-e2e-"));
-const url = "http://localhost:9147";
+let url;
 let server;
 async function boot(strict = false) {
   server = spawn(process.env.KATHA_BIN || "../target/release/katha.exe", [], {
     env: {
       ...process.env,
       KATHA_DATA: dir,
+      KATHA_PORT: "0",
       KATHA_REQUIRE_PAIRING: strict ? "1" : undefined,
     },
     windowsHide: true,
   });
   return new Promise((resolve, reject) => {
     server.on("error", reject);
-    server.on("exit", () => reject(Error("Katha exited. Check port 9147.")));
+    server.on("exit", () =>
+      reject(Error("Katha exited. Check server startup.")),
+    );
     server.stdout.on("data", (d) => {
       const m = String(d).match(/device: (\w+)/);
-      if (m) resolve(m[1]);
+      if (m) {
+        url = String(d).match(/http:\/\/localhost:\d+/)[0];
+        resolve(m[1]);
+      }
     });
   });
 }
@@ -62,10 +68,28 @@ test("pair, model reset, persistence, origin and revocation", async ({
   expect((await api("state")).voice).toBe("gemini-live-1");
   expect(await api("voice", "obsolete")).toBe(400);
   expect(await api("key", "bad", "google")).toBe(400);
+  await page.getByText("Story preferences", { exact: true }).click();
+  const mode = page.getByRole("combobox", { name: "Playback", exact: true });
+  await expect(mode).toHaveValue("continuous");
+  await mode.selectOption("precise");
+  await expect
+    .poll(async () => await api("state"))
+    .toMatchObject({ precise: true, continuous: false });
+  await mode.selectOption("quick");
+  await expect
+    .poll(async () => await api("state"))
+    .toMatchObject({ precise: false, continuous: false });
+  expect(await api("playback", "other")).toBe(400);
+  const limit = page.getByLabel("Maximum minutes per story");
+  await limit.fill("42");
+  await expect.poll(async () => (await api("state")).limit).toBe(42);
+  await page.getByRole("button", { name: "Reset preferences" }).click();
+  await expect(limit).toHaveValue("120");
+  await expect(mode).toHaveValue("continuous");
   await api("voice", "gemini-4-live");
   await stop();
   await boot(true);
-  await page.reload();
+  await page.goto(url);
   expect((await api("state")).voice).toBe("gemini-4-live");
   await api("reset");
   const state = await api("state");
@@ -107,6 +131,13 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
     }),
   );
   await page.addInitScript(() => {
+    const Context = window.AudioContext;
+    window.AudioContext = class extends Context {
+      constructor(...args) {
+        super(...args);
+        window.playback ??= this;
+      }
+    };
     navigator.mediaDevices.getUserMedia = async () => {
       const a = new AudioContext();
       const dest = a.createMediaStreamDestination();
@@ -114,6 +145,7 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
     };
   });
   let frames = 0,
+    suspended = false,
     heard = false,
     attachment;
   await page.routeWebSocket("**/live", (ws) => {
@@ -121,6 +153,7 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
       if (typeof m !== "string") {
         frames++;
       } else if (JSON.parse(m).event === "first played") heard = true;
+      else if (JSON.parse(m).suspended) suspended = JSON.parse(m).cut;
       else if (JSON.parse(m).document) attachment = JSON.parse(m);
     });
     ws.send(JSON.stringify({ ready: true, state: "Listening" }));
@@ -163,6 +196,8 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
   const n = frames;
   await page.waitForTimeout(200);
   expect(frames).toBe(n);
+  await page.evaluate(() => window.playback.suspend());
+  await expect.poll(() => suspended).toBeTruthy();
   await page.getByLabel("End call").click();
   await expect(page.getByText("Start Live Voice Call")).toBeVisible();
 });
@@ -307,9 +342,17 @@ test("history uses measured durations, and retry only requeues a failed job once
         });
         return r.ok ? r.json() : r.status;
       }, op);
+    db.prepare("UPDATE jobs SET bookmark='1:24000',paused=1 WHERE id=?").run(
+      "test-history",
+    );
     const row = (await api("history")).find((x) => x[0] === "test-history");
     expect(row[9]).toEqual(30);
+    expect(row[10]).toEqual(30);
     expect(await api("retry")).toEqual({});
+    expect(
+      db.prepare("SELECT paused FROM jobs WHERE id=?").get("test-history")
+        .paused,
+    ).toBe(0);
     db.prepare("UPDATE jobs SET status=? WHERE id=?").run(
       "ready",
       "test-history",
@@ -321,4 +364,263 @@ test("history uses measured durations, and retry only requeues a failed job once
   } finally {
     db.close();
   }
+});
+
+test("pairing failures are bounded", async ({ request }) => {
+  await boot(true);
+  for (let i = 0; i < 11; i++) {
+    const response = await request.post(url + "/api", {
+      headers: { Origin: url, "X-Katha": "1" },
+      data: { op: "pair", code: "invalid" },
+    });
+    expect(response.status()).toBe(i < 10 ? 401 : 429);
+  }
+});
+
+test("prepared playback drains exactly once across voice reconnect and manual pause", async ({
+  page,
+}) => {
+  await boot();
+  await page.route("**/api", (route) =>
+    route.fulfill({
+      json:
+        route.request().postDataJSON().op === "state"
+          ? {
+              device: "test",
+              voice: "gemini-4-live",
+              google: true,
+              continuous: true,
+            }
+          : [],
+    }),
+  );
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ctx = new AudioContext();
+      await ctx.resume();
+      return ctx.createMediaStreamDestination().stream;
+    };
+  });
+  const reports = [];
+  let send;
+  await page.routeWebSocket("**/live", (ws) => {
+    send = (data) => ws.send(JSON.stringify(data));
+    ws.onMessage((m) => {
+      if (typeof m === "string") reports.push(JSON.parse(m));
+    });
+    send({ state: "Listening", ready: true });
+  });
+  await page.goto(url);
+  await page.getByText("Start Live Voice Call").click();
+  await expect(page.getByRole("heading", { name: "Listening" })).toBeVisible();
+  const job = "cache";
+  const starts = [0, 2];
+  send({
+    state: "Preparing",
+    preparing: true,
+    job,
+    continuous: true,
+    recordingSection: 2,
+    minutes: 2,
+  });
+  await expect(page.getByText("Recording section 2 of 2")).toBeVisible();
+  await expect(page.getByLabel("Recording progress")).toHaveAttribute(
+    "value",
+    "1",
+  );
+  const cache = (gen, section, seq, count, base = 0) =>
+    send({
+      gen,
+      section,
+      seq,
+      job,
+      cached: true,
+      continuous: true,
+      base,
+      pcm: Buffer.alloc(count * 2, 15).toString("base64"),
+    });
+  send({
+    state: "Preparing",
+    starts,
+    durationSeconds: 3,
+    gen: 1,
+    job,
+    flush: true,
+    continuous: true,
+  });
+  cache(2, 0, 1, 48000);
+  cache(3, 1, 2, 24000);
+  send({ job, gen: 3, endOfStory: 2 });
+  await expect.poll(() => reports.some((d) => d.played > 2000)).toBeTruthy();
+  await expect(page.getByLabel("Playback progress")).toHaveAttribute(
+    "max",
+    "3",
+  );
+  await expect(page.getByLabel("Recording progress")).toHaveCount(0);
+  await page.getByLabel("Pause story", { exact: true }).click();
+  await expect.poll(() => reports.some((d) => d.pause)).toBeTruthy();
+  const pos = reports.find((d) => d.pause).cursor.played;
+  expect(pos).toBeGreaterThan(0);
+  expect(pos).toBeLessThan(48000);
+  send({ state: "Paused", flush: true, gen: 4, voiceOffline: true });
+  await page.getByLabel("Resume story", { exact: true }).click();
+  await expect.poll(() => reports.some((d) => d.resume === job)).toBeTruthy();
+  send({
+    job,
+    state: "Preparing",
+    starts,
+    gen: 5,
+    flush: true,
+    continuous: true,
+    base: pos,
+  });
+  cache(6, 0, 3, 48000 - pos, pos);
+  cache(7, 1, 4, 24000);
+  send({ job, gen: 7, endOfStory: 4 });
+  send({
+    voiceOffline: true,
+    notice: "Reconnecting voice controls. Playback continues.",
+  });
+  await expect(page.getByText(/Reconnecting voice controls/)).toBeVisible();
+  send({ voiceOffline: false, ready: true, state: "Narrating", notice: "" });
+  await expect
+    .poll(() => reports.filter((d) => d.drained), { timeout: 6500 })
+    .toEqual([
+      expect.objectContaining({ job, section: 1, played: 24000, drained: 4 }),
+    ]);
+  send({ storyEnded: true, turnEnd: true, preparing: false });
+  expect(
+    reports.filter(
+      (d) => d.cut || d.event === "underrun" || d.event === "overrun",
+    ),
+  ).toEqual([]);
+  await expect(page.getByRole("heading", { name: "Listening" })).toBeVisible();
+  await page.getByLabel("End call").click();
+});
+
+test("a browser socket reconnect keeps queued samples and never restarts the chapter", async ({
+  page,
+}) => {
+  await boot();
+  await page.route("**/api", (route) =>
+    route.fulfill({
+      json:
+        route.request().postDataJSON().op === "state"
+          ? {
+              device: "test",
+              voice: "gemini-4-live",
+              google: true,
+              continuous: true,
+            }
+          : [],
+    }),
+  );
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ctx = new AudioContext();
+      await ctx.resume();
+      return ctx.createMediaStreamDestination().stream;
+    };
+    const Node = window.AudioWorkletNode;
+    window.playedFrames = [];
+    window.AudioWorkletNode = class extends Node {
+      constructor(...args) {
+        super(...args);
+        this.port.addEventListener("message", ({ data: d }) => {
+          if (d.job && d.played !== undefined)
+            window.playedFrames.push([d.time, d.played]);
+        });
+        this.port.start();
+      }
+    };
+  });
+  const reports = [];
+  let opened = 0,
+    closed = false;
+  const job = "resume-buffer",
+    voice = "gemini-4-live";
+  await page.routeWebSocket("**/live", (ws) => {
+    opened++;
+    const send = (d) => ws.send(JSON.stringify(d));
+    ws.onMessage((m) => {
+      if (typeof m !== "string") return;
+      const d = JSON.parse(m);
+      reports.push(d);
+      if (d.played > 3000 && !closed) {
+        closed = true;
+        ws.close();
+      }
+      if (d.continueCache) {
+        send({ job, attached: true, voiceOffline: false, state: "Narrating" });
+        send({
+          job,
+          gen: 3,
+          seq: 2,
+          section: 0,
+          base: 120000,
+          cached: true,
+          continuous: true,
+          pcm: Buffer.alloc(48000, 12).toString("base64"),
+        });
+        send({ job, gen: 3, endOfStory: 2 });
+      }
+      if (d.drained)
+        send({ storyEnded: true, turnEnd: true, preparing: false });
+    });
+    send({ state: "Listening", ready: true });
+    if (opened === 1) {
+      send({
+        state: "Preparing",
+        gen: 1,
+        job,
+        voice,
+        ratio: 1,
+        starts: [0],
+        continuous: true,
+        flush: true,
+      });
+      send({
+        job,
+        gen: 2,
+        seq: 1,
+        section: 0,
+        base: 0,
+        cached: true,
+        continuous: true,
+        pcm: Buffer.alloc(240000, 13).toString("base64"),
+      });
+    }
+  });
+  await page.goto(url);
+  await page.getByText("Start Live Voice Call").click();
+  await expect
+    .poll(() => reports.some((d) => d.drained), { timeout: 12000 })
+    .toBeTruthy();
+  expect(opened).toBe(2);
+  const rejoin = reports.find((d) => d.continueCache);
+  expect(rejoin.continueCache).toMatchObject({
+    job,
+    voice,
+    ratio: 1,
+    section: 0,
+    gen: 2,
+    seq: 1,
+    offset: 120000,
+  });
+  expect(rejoin.cursor.played).toBeGreaterThan(3000);
+  expect(rejoin.cursor.played).toBeLessThan(120000);
+  expect(reports.find((d) => d.drained).played).toBe(144000);
+  const frames = await page.evaluate(() => window.playedFrames);
+  const errors = frames
+    .slice(1)
+    .map(([t, n], i) =>
+      Math.abs(t - frames[i][0] - (n - frames[i][1]) / 24000),
+    );
+  expect(Math.max(...errors)).toBeLessThan(0.02);
+  expect(
+    reports.filter(
+      (d) => d.event === "underrun" || d.event === "overrun" || d.resume,
+    ),
+  ).toEqual([]);
+  await page.getByLabel("End call").click();
 });

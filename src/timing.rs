@@ -18,6 +18,25 @@ pub fn matches(script: &str, spoken: &str) -> bool {
         return false;
     }
 
+    if a.len() <= 12 {
+        // A single spelling variation, never a missing word or a tiny prefix.
+        let mut diff = a.iter().zip(&b).filter(|(x, y)| x != y);
+        if a.len() != b.len() {
+            return false;
+        }
+        let Some((x, y)) = diff.next() else {
+            return false;
+        };
+        let (mut x, mut y) = (x.chars().collect::<Vec<_>>(), y.chars().collect::<Vec<_>>());
+        if diff.next().is_some() || x.len().min(y.len()) < 3 {
+            return false;
+        }
+        if x.len() < y.len() {
+            std::mem::swap(&mut x, &mut y)
+        }
+        let i = x.iter().zip(&y).take_while(|(l, r)| l == r).count();
+        return x.len() - y.len() <= 1 && x[i + 1..] == y[i + usize::from(x.len() == y.len())..];
+    }
     if a.last() != b.last() || a.len() > 1500 || b.len() > 1500 {
         return false;
     }
@@ -87,6 +106,36 @@ pub fn initial(language: &str, style: &str, pace: &str, minutes: i64) -> i64 {
         })
     .clamp(82, 175)
 }
+// Start with one minute of prior weight. A single unusually fast or slow
+// sample should only partly influence the next story.
+pub fn manuscript_rate(base: i64, words: i64, samples: i64) -> i64 {
+    const MINUTE: i64 = 24_000 * 60;
+    let estimate = (words + base) * MINUTE / (samples + MINUTE);
+    estimate.clamp((base * 9 / 10).max(70), (base * 11 / 10).min(200))
+}
+
+#[test]
+fn manuscript_calibration_is_bounded() {
+    assert_eq!(manuscript_rate(170, 0, 0), 170);
+    assert_eq!(manuscript_rate(170, 190, 1440000), 180);
+    assert_eq!(manuscript_rate(196, 210, 1440000), 200);
+    assert_eq!(manuscript_rate(165, 70, 1440000), 148);
+}
+
+// Adjust delivery speed from measured prior audio without rewriting the manuscript.
+pub fn reading_rate(base: i64, words: i64, seconds: f64) -> i64 {
+    let wanted = (words as f64 * 60.0 / seconds.max(1.0)).round() as i64;
+    wanted.clamp((base * 85 / 100).max(70), (base * 115 / 100).max(70))
+}
+
+#[test]
+fn manuscript_pacing_tracks_remaining_time() {
+    assert_eq!(reading_rate(175, 160, 60.), 160);
+    assert_eq!(reading_rate(160, 160, 65.), 148);
+    assert_eq!(reading_rate(160, 160, 85.), 136);
+    assert_eq!(reading_rate(160, 160, -1.), 184);
+}
+
 pub fn pace(minutes: i64, base: i64, prior: &[(String, i64)]) -> (i64, i64) {
     const PER_MINUTE: i64 = 24_000 * 60;
     let (mut measured, mut spoken, mut pending) = (0, 0, 0);
@@ -103,7 +152,15 @@ pub fn pace(minutes: i64, base: i64, prior: &[(String, i64)]) -> (i64, i64) {
     let rate = ((spoken + base) * PER_MINUTE / (measured + PER_MINUTE)).clamp(80, 205);
     let remaining = (minutes - prior.len() as i64).max(1);
     let words = ((minutes * PER_MINUTE - measured) * rate / PER_MINUTE - pending) / remaining;
-    (rate, words.clamp(rate * 2 / 3, rate * 4 / 3))
+    // When several accepted sections ran short, allow up to two minutes
+    // per remaining slot. Stay below the 177-second PCM ceiling with
+    // headroom for natural pauses and variations in speaking speed.
+    let ceiling = if measured > 0 && minutes >= 4 {
+        (rate * 2).min(340)
+    } else {
+        rate * 4 / 3
+    };
+    (rate, words.clamp(rate * 2 / 3, ceiling))
 }
 #[test]
 fn pacing_accounts_for_unrendered_sections() {
@@ -117,9 +174,24 @@ fn pacing_accounts_for_unrendered_sections() {
     assert!(initial("Hindi", "Bedtime", "slow", 40) < initial("Hindi", "Audiobook", "natural", 2));
 }
 
+// Limit rate adjustment to preserve phrasing and pitch. Farther outside
+// the target, let the recording finish naturally and report the actual time.
+pub fn continuous_ratio(requested: f64) -> f64 {
+    requested.clamp(0.90, 1.10)
+}
+
+pub fn fitted_samples(samples: usize, ratio: f64) -> usize {
+    if samples < 2880 || !(0.90..=1.10).contains(&ratio) {
+        samples
+    } else {
+        (samples as f64 * ratio).round() as usize
+    }
+}
+
 // Overlap-add at locally matched waveform boundaries. Never remove the tail.
 pub fn fit(bytes: Vec<u8>, ratio: f64) -> Vec<u8> {
-    if bytes.len() < 5760 || !(0.95..=1.05).contains(&ratio) || (ratio - 1.).abs() < 0.001 {
+    let len = fitted_samples(bytes.len() / 2, ratio);
+    if len == bytes.len() / 2 {
         return bytes;
     }
     let input: Vec<f32> = bytes
@@ -128,7 +200,6 @@ pub fn fit(bytes: Vec<u8>, ratio: f64) -> Vec<u8> {
         .iter()
         .map(|x| i16::from_le_bytes([x[0], x[1]]) as f32)
         .collect();
-    let len = (input.len() as f64 * ratio).round() as usize;
     let mut out = vec![0f32; len];
     let block = 960usize;
     let overlap = 480usize;
@@ -267,27 +338,71 @@ fn hindi_progress() {
     assert!(remaining("मीरा झील पर गई", "मीरा पहाड़").is_none());
     assert!(remaining("मीरा झील पर गई", "मीरा झील पर गई").is_none());
     assert!(!matches("कला", "कल"));
-}
-
-// Compensate for writers that consistently undershoot the requested word count.
-// Keep the measured narration rate separate from this text-only adjustment.
-pub fn writer_budget(target: i64, history: &[(String, i64)], base: i64) -> i64 {
-    if history.is_empty() {
-        return target;
-    }
-    let recent = history.iter().rev().take(3);
-    let mut count = 0;
-    let mut total = 0;
-    for (script, _) in recent {
-        total += script.split_whitespace().count() as i64;
-        count += 1
-    }
-    let typical = (total / count).max(1);
-    (target * base / typical).clamp(target, target * 5 / 4)
+    assert!(matches("the final scene", "the final sceme"));
+    assert!(!matches("the final scene", "the final"));
+    assert!(!matches("wrong", "right"));
 }
 #[test]
-fn bounded_writer_budget() {
-    assert_eq!(writer_budget(160, &[], 160), 160);
-    assert_eq!(writer_budget(160, &[("short ".repeat(90), 0)], 160), 200);
-    assert_eq!(writer_budget(160, &[("long ".repeat(230), 0)], 160), 160);
+fn twenty_minute_budget_adjusts_to_measured_voice() {
+    for actual_rate in [125, 150, 175, 195] {
+        let mut parts: Vec<(String, i64)> = vec![];
+        for i in 0..20 {
+            // Writer stays two passages ahead. Include a short opening and
+            // alternating length errors from the writer.
+            if i >= 2 {
+                let (text, samples) = &mut parts[i - 2];
+                *samples = text.split_whitespace().count() as i64 * 1440000 / actual_rate;
+            }
+            let (_, budget) = pace(20, 170, &parts);
+            let len = if i == 0 {
+                65
+            } else {
+                budget * if i % 2 == 0 { 91 } else { 109 } / 100
+            };
+            parts.push(("word ".repeat(len as usize), 0));
+        }
+        let words = parts
+            .iter()
+            .map(|p| p.0.split_whitespace().count() as i64)
+            .sum::<i64>();
+        let seconds = words * 60 / actual_rate;
+        println!("20-minute simulation at {actual_rate} wpm: {seconds}s");
+        assert!((1140..=1260).contains(&seconds));
+    }
+}
+
+#[test]
+fn bounded_duration_fit_keeps_pitch_and_final_sample() {
+    let source: Vec<u8> = (0..48000)
+        .flat_map(|i| {
+            ((i as f64 * 220. * std::f64::consts::TAU / 24000.)
+                .sin()
+                .mul_add(14000., 0.) as i16)
+                .to_le_bytes()
+        })
+        .collect();
+    for ratio in [
+        continuous_ratio(0.6),
+        0.9995,
+        1.,
+        1.0005,
+        continuous_ratio(1.4),
+    ] {
+        let output = fit(source.clone(), ratio);
+        assert_eq!(output.len(), 2 * fitted_samples(48000, ratio));
+        assert_eq!(&output[output.len() - 2..], &source[source.len() - 2..]);
+        let wave: Vec<i16> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| i16::from_le_bytes(*v))
+            .collect();
+        let cycles = wave.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count();
+        let frequency = cycles as f64 * 24000. / wave.len() as f64;
+        assert!(
+            (frequency - 220.).abs() < 3.,
+            "{frequency} at ratio {ratio}"
+        );
+    }
+    assert_eq!(fitted_samples(2800, 1.1), 2800);
 }

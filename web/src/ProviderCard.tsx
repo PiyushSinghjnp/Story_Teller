@@ -77,7 +77,7 @@ export function ProviderCard({
         notify(
           google
             ? "Model metadata checked. Use the voice test to confirm Live access."
-            : "Catalog visible. Test a model to confirm inference access.",
+            : "Credential checked with " + result.checked,
         );
         if (!google) {
           setModels(result.models || []);
@@ -165,6 +165,12 @@ export function ProviderCard({
               {visible ? <EyeOff size={19} /> : <Eye size={19} />}
             </button>
           </div>
+          {!google && (
+            <small>
+              Saving runs a one-token inference check using your writer or an
+              available test model. This may use quota.
+            </small>
+          )}
           <div className="actions">
             <button className="saveKey" disabled={!!busy}>
               {busy === "key"

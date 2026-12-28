@@ -301,3 +301,130 @@ test("quiet breathing spaces replenish the lead across four provider boundaries"
   assert.ok(!events.some((e) => e.drained));
   assert.equal(events.filter((e) => e.mic).length, 5212);
 });
+
+test("empty PCM never enters playback", () => {
+  const { node, send } = device();
+  send({ samples: new Int16Array(0), gen: 1 });
+  assert.equal(node.q.length, 0);
+});
+
+test("reply freezes narration and resumes at the exact sample after draining", () => {
+  const { send, run, events } = device(24000);
+  send({
+    job: "story",
+    section: 0,
+    gen: 2,
+    seq: 1,
+    samples: Int16Array.from({ length: 2400 }, (_, i) => i + 1),
+  });
+  run(25);
+  send({ job: "", gen: 3, seq: 2, samples: new Int16Array(1200).fill(-500) });
+  send({
+    job: "story",
+    section: 1,
+    gen: 4,
+    seq: 3,
+    samples: new Int16Array(600).fill(4000),
+  });
+  assert.ok(run(50).every((x) => x === -500 / 32768));
+  assert.equal(events.filter((e) => e.replyDrained).length, 1);
+  assert.equal(events.filter((e) => e.drained).length, 0);
+  const out = run(100);
+  assert.equal(out[0], 601 / 32768);
+  assert.equal(out[1799], 2400 / 32768);
+  assert.equal(out[1800], 4000 / 32768);
+  assert.equal(events.filter((e) => e.drained).length, 1);
+});
+test("cut during reply invalidates both queues, late packets and duplicates", () => {
+  const { send, run } = device(24000);
+  const a = {
+    job: "a",
+    gen: 3,
+    seq: 1,
+    samples: new Int16Array(4800).fill(900),
+  };
+  send(a);
+  run(20);
+  send({ ...a, job: "", seq: 2, gen: 4 });
+  run(20);
+  send({ flush: true, minGen: 5 });
+  send({ ...a, seq: 3 });
+  assert.ok(run(100).every((x) => x === 0));
+  send({ ...a, gen: 5, seq: 4 });
+  send({ ...a, gen: 5, seq: 4 });
+  run(200);
+  assert.ok(run(10).every((x) => x === 0));
+});
+
+test("a reply packet gap does not release the frozen story before turn completion", () => {
+  const { send, run } = device(24000);
+  send({
+    job: "story",
+    gen: 1,
+    seq: 1,
+    samples: new Int16Array(4800).fill(800),
+  });
+  run(30);
+  const reply = {
+    job: "",
+    gen: 2,
+    seq: 2,
+    liveReply: true,
+    samples: new Int16Array(240).fill(-500),
+  };
+  send(reply);
+  run(10);
+  assert.ok(run(100).every((x) => x === 0));
+  send({ ...reply, seq: 3 });
+  send({ turnEnd: true, seq: 2 });
+  assert.ok(run(10).every((x) => x < 0));
+  assert.ok(run(10).every((x) => x === 0));
+  send({ turnEnd: true, seq: 3 });
+  assert.ok(run(10).every((x) => x > 0));
+});
+
+test("continuous audio survives sustained room noise while mic frames still reach voice controls", () => {
+  const { events, send, run, node } = device(24000);
+  for (let i = 0; i < 4; i++)
+    send({
+      gen: i + 1,
+      seq: i + 1,
+      job: "story",
+      section: i,
+      continuous: true,
+      samples: new Int16Array(12000).fill((i + 1) * 1024),
+    });
+  const y = run(2000, (i) => 0.23 * Math.sin(0.35 * i));
+  assert.equal(events.filter((d) => d.mic).length, 100);
+  assert.ok(!events.some((d) => d.cut));
+  assert.ok(y.every((x, i) => x === (Math.floor(i / 12000) + 1) / 32));
+  const drains = events.filter((d) => d.drained);
+  assert.equal(drains.length, 1);
+  assert.equal(drains[0].seq, 4);
+  assert.equal(drains[0].lastSample, 12000);
+  assert.equal(drains[0].played, undefined);
+  assert.equal(node.size, 0);
+});
+
+test("explicit pause flushes the entire continuous lookahead, then resumes at its saved base", () => {
+  const { events, send, run } = device(24000);
+  const chunk = (gen, seq, section, base = 0) => ({
+    gen,
+    seq,
+    section,
+    base,
+    continuous: true,
+    job: "story",
+    samples: new Int16Array(24000).fill(4096),
+  });
+  send(chunk(2, 1, 0));
+  send(chunk(3, 2, 1));
+  run(120);
+  send({ flush: true, minGen: 4 });
+  send(chunk(3, 3, 1));
+  assert.ok(run(500).every((x) => x === 0));
+  assert.ok(!events.some((d) => d.drained));
+  send(chunk(5, 4, 0, 2880));
+  assert.ok(run(1000).every((x) => x === 0.125));
+  assert.equal(events.findLast((d) => d.drained).lastSample, 26880);
+});

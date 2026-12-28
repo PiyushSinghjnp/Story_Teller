@@ -8,6 +8,8 @@ import {
   Mic,
   MicOff,
   PhoneOff,
+  Pause,
+  Play,
   Keyboard,
   X,
   AudioLines,
@@ -85,6 +87,7 @@ function App() {
     [sheet, S] = useState(""),
     [feedback, F] = useState(""),
     [history, H] = useState<any[]>([]),
+    [limit, setLimit] = useState<string | null>(null),
     [list, L] = useState<any[]>([]),
     [loading, setLoading] = useState(true),
     [savingVoice, setSavingVoice] = useState(false),
@@ -100,7 +103,22 @@ function App() {
       void refresh();
       return;
     }
-    D((x: any) => ({ ...x, ...patch }));
+    D((x: any) => ({
+      ...x,
+      ...(patch.job && patch.job !== x.job
+        ? {
+            position: 0,
+            title: "",
+            minutes: 0,
+            wpm: null,
+            recordingSection: null,
+            durationSeconds: 0,
+            continuous: false,
+            storyEnded: false,
+          }
+        : {}),
+      ...patch,
+    }));
   };
   const fail = (e: Error) => {
     F(e.message);
@@ -123,6 +141,22 @@ function App() {
     }
   }
   const sheetRequest = useRef(0);
+  const pendingLimit = useRef(Promise.resolve());
+  const limitRevision = useRef(0);
+  function changeLimit(value: string | null) {
+    setLimit(value);
+    const revision = ++limitRevision.current;
+    if (
+      value !== null &&
+      (!Number.isInteger(+value) || +value < 1 || +value > 120)
+    )
+      return;
+    pendingLimit.current = pendingLimit.current.then(async () => {
+      if (revision !== limitRevision.current) return;
+      await action(value === null ? "reset" : "limit", "", Number(value));
+      if (revision === limitRevision.current) setLimit(null);
+    });
+  }
   function open(title: string, op = "", id = "") {
     const request = ++sheetRequest.current;
     L([]);
@@ -156,14 +190,16 @@ function App() {
   useEffect(() => {
     if (sheet && !dialog.current?.open) dialog.current?.showModal();
     else if (!sheet) dialog.current?.close();
-    if (
-      sheet === "History" ||
-      history.some((x) => ["writing", "queued"].includes(x[2]))
-    ) {
+  }, [sheet]);
+  const pollHistory =
+    sheet === "History" ||
+    history.some((x) => ["writing", "queued"].includes(x[2]));
+  useEffect(() => {
+    if (pollHistory) {
       const i = setInterval(refresh, 4000);
       return () => clearInterval(i);
     }
-  }, [sheet, history.length, history[0]?.[2]]);
+  }, [pollHistory]);
   const paired = !!prefs.device;
   function settings() {
     open(paired ? "Settings" : "Pair device");
@@ -256,17 +292,34 @@ function App() {
           ) : live ? (
             <>
               <h2>{data.state}</h2>
-              {data.job && (
+              {data.state === "Preparing" && data.recordingSection ? (
                 <>
                   <small>
-                    {data.title || "Your story"} · {clock(data.position || 0)}
-                    {data.wpm ? " · " + data.wpm + " WPM target" : ""}
+                    Recording section {data.recordingSection} of {data.minutes}
                   </small>
                   <progress
-                    value={data.position || 0}
-                    max={(data.minutes || 120) * 60}
+                    aria-label="Recording progress"
+                    value={data.recordingSection - 1}
+                    max={data.minutes}
                   />
                 </>
+              ) : (
+                data.job && (
+                  <>
+                    <small>
+                      {data.title || "Your story"} · {clock(data.position || 0)}
+                      {data.durationSeconds
+                        ? " / " + clock(data.durationSeconds)
+                        : ""}
+                      {data.wpm ? " · " + data.wpm + " WPM target" : ""}
+                    </small>
+                    <progress
+                      value={data.position || 0}
+                      aria-label="Playback progress"
+                      max={data.durationSeconds || (data.minutes || 120) * 60}
+                    />
+                  </>
+                )
               )}
             </>
           ) : (
@@ -361,6 +414,27 @@ function App() {
             <div className="tools">
               {data.job && (
                 <>
+                  {data.continuous &&
+                    !data.storyEnded &&
+                    (data.state === "Paused" ||
+                      data.state === "Narrating" ||
+                      (data.state === "Preparing" &&
+                        data.recordingSection)) && (
+                      <button
+                        aria-label={
+                          data.state === "Paused"
+                            ? "Resume story"
+                            : "Pause story"
+                        }
+                        onClick={() =>
+                          data.state === "Paused"
+                            ? call.current?.send({ resume: data.job })
+                            : call.current?.pauseStory()
+                        }
+                      >
+                        {data.state === "Paused" ? <Play /> : <Pause />}
+                      </button>
+                    )}
                   <button
                     aria-label="Sources"
                     onClick={() => open("Sources", "sources", data.job)}
@@ -476,20 +550,33 @@ function App() {
             <details className="storyOptions">
               <summary>Story preferences</summary>
               <label>
-                Timing
+                Playback
                 <select
                   disabled={live}
-                  value={prefs.precise ? "precise" : "quick"}
-                  onChange={(e) =>
-                    action("precise", "", e.target.value === "precise")
+                  value={
+                    prefs.precise
+                      ? "precise"
+                      : prefs.continuous
+                        ? "continuous"
+                        : "quick"
                   }
+                  onChange={(e) => action("playback", "", e.target.value)}
                 >
+                  <option value="continuous">
+                    Continuous · prepare all audio first
+                  </option>
                   <option value="quick">Quick Start</option>
                   <option value="precise">
                     Precise Duration · render before listening
                   </option>
                 </select>
               </label>
+              {prefs.continuous && (
+                <small>
+                  Allow extra time before the story begins. Say “pause” or “रुको”
+                  to stop, then “continue” or “आगे सुनाओ” to resume.
+                </small>
+              )}
               <label>
                 Default style
                 <select
@@ -515,22 +602,26 @@ function App() {
                   type="number"
                   min="1"
                   max="120"
-                  defaultValue={prefs.limit}
-                  onBlur={(e) => action("limit", "", +e.target.value)}
+                  value={limit ?? prefs.limit ?? 120}
+                  onChange={(e) => changeLimit(e.target.value)}
+                  onBlur={(e) => {
+                    if (!e.target.validity.valid || !e.target.value)
+                      setLimit(null);
+                  }}
                 />
               </label>
               <p>
-                Quick Start uses approximate timing. Precise Duration renders
-                the story first and may use extra quota. Writing continues after
-                hang-up.
+                Continuous and Precise Duration prepare the full recording and
+                may use extra quota. Quick Start streams as the voice reads.
+                Writing continues after hang-up.
               </p>
             </details>
             <details>
               <summary>Voice & privacy</summary>
               <p>
-                Microphone and playback run together. Speak over narration to
-                interrupt. The provider controls turn-taking. Anyone using this
-                laptop can open local Katha unless local pairing is enabled.
+                Microphone and playback run together. In Continuous mode, ask to
+                pause or use the pause button. Anyone using this laptop can open
+                local Katha unless local pairing is enabled.
               </p>
             </details>
             <button onClick={() => open("Devices", "devices")}>
@@ -539,7 +630,7 @@ function App() {
             <button onClick={() => open("Diagnostics", "events")}>
               <Activity /> Diagnostics
             </button>
-            <button disabled={live} onClick={() => action("reset")}>
+            <button disabled={live} onClick={() => changeLimit(null)}>
               Reset preferences
             </button>
           </>
@@ -590,6 +681,7 @@ function App() {
                 mark,
                 count,
                 before,
+                bookmarkBefore,
               ]) => (
                 <article key={id}>
                   <h3>{title}</h3>
@@ -599,7 +691,8 @@ function App() {
                     {mark &&
                       " · Bookmark " +
                         clock(
-                          +mark.split(":")[0] * 60 + mark.split(":")[1] / 24000,
+                          (bookmarkBefore ?? +mark.split(":")[0] * 60) +
+                            mark.split(":")[1] / 24000,
                         )}
                   </small>
                   <div>
@@ -748,7 +841,8 @@ function App() {
                 F("Wait for the call to connect.");
                 return;
               }
-              call.current.flush();
+              if (call.current.continuous) call.current.save();
+              else call.current.flush();
               call.current.send(message);
               S("");
             }}

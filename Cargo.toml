@@ -24,6 +24,7 @@ scraper = "0.24"
 psl = "2"
 pdf-extract = "0.12.1"
 tempfile = "3.27.0"
+roxmltree = "0.20"
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61.2",features=["Win32_Foundation","Win32_Security_Cryptography","Win32_System_JobObjects","Win32_System_Threading"]}
 [profile.dev]

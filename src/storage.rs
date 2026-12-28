@@ -149,7 +149,7 @@ pub async fn vault(_: String, _: Option<String>) -> Result<String, String> {
     Err("Use the development session vault".into())
 }
 pub async fn claim(db: &SqlitePool, owner: &str) -> sqlx::Result<Option<sqlx::sqlite::SqliteRow>> {
-    sqlx::query("UPDATE jobs SET status='writing',owner=?,lease=unixepoch()+120 WHERE id=(SELECT id FROM jobs WHERE status='queued' OR (status='writing' AND lease<unixepoch()) ORDER BY created DESC,rowid DESC LIMIT 1) RETURNING *").bind(owner).fetch_optional(db).await
+    sqlx::query("UPDATE jobs SET status='writing',owner=?,lease=unixepoch()+120 WHERE id=(SELECT id FROM jobs WHERE (status='queued' AND lease<=unixepoch()) OR (status='writing' AND lease<unixepoch()) ORDER BY created DESC,rowid DESC LIMIT 1) RETURNING *").bind(owner).fetch_optional(db).await
 }
 // Compare in SQLite so a late packet can never undo a newer observation.
 // Only an explicit navigation command can use the unrestricted cursor setter.
@@ -157,6 +157,7 @@ pub async fn advance_cursor(db: &SqlitePool, id: &str, n: i64, s: i64) -> sqlx::
     sqlx::query("UPDATE jobs SET section=?1,offset=?2 WHERE id=?3 AND status!='cancelled' AND (section<?1 OR (section=?1 AND offset<?2)) AND EXISTS(SELECT 1 FROM parts WHERE job=?3 AND n=?1)").bind(n).bind(s.clamp(0,86400000)).bind(id).execute(db).await?;
     Ok(())
 }
+#[cfg(test)]
 pub async fn cursor(db: &SqlitePool, id: &str, n: i64, s: i64) -> sqlx::Result<()> {
     sqlx::query("UPDATE jobs SET section=?,offset=? WHERE id=? AND status!='cancelled' AND EXISTS(SELECT 1 FROM parts WHERE job=? AND n=?)").bind(n).bind(s.clamp(0,86400000)).bind(id).bind(id).bind(n).execute(db).await?;
     Ok(())

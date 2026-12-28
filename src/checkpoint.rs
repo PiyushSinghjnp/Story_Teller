@@ -3,14 +3,20 @@ use super::*;
 // Only aligned assistant output with a device playback observation is eligible.
 // A seek into a later chapter does not imply that earlier chapters played.
 pub(super) async fn heard(db: &SqlitePool, id: &str, section: i64) -> anyhow::Result<Value> {
-    let rows=sqlx::query("SELECT n,script,evidence,heard,samples,verified,alignment,ratio FROM parts JOIN jobs ON jobs.id=parts.job WHERE job=? AND n<=? AND heard>0 ORDER BY (n=0) DESC,n DESC LIMIT 6").bind(id).bind(section).fetch_all(db).await?;
+    let rows=sqlx::query("SELECT n,script,evidence,heard,heard_from,samples,verified,alignment,ratio,jobs.section,jobs.offset FROM parts JOIN jobs ON jobs.id=parts.job WHERE job=? AND n<=? AND heard>0 ORDER BY (n=0) DESC,n DESC LIMIT 6").bind(id).bind(section).fetch_all(db).await?;
     let mut context = Vec::new();
     let mut rows = rows;
     rows.sort_by_key(|row| row.get::<i64, _>("n"));
     for row in rows {
         let n: i64 = row.get("n");
         let samples: i64 = row.get("samples");
-        let at = (row.get::<i64, _>("heard") as f64 / row.get::<f64, _>("ratio").max(0.1)) as usize;
+        let ratio = row.get::<f64, _>("ratio").max(0.1);
+        let start = (row.get::<i64, _>("heard_from") as f64 / ratio) as usize;
+        let mut heard = row.get::<i64, _>("heard");
+        if n == row.get::<i64, _>("section") && n == section {
+            heard = heard.min(row.get::<i64, _>("offset"));
+        }
+        let at = (heard as f64 / ratio) as usize;
         let script: &str = row.get("script");
         let complete = row.get::<bool, _>("verified")
             && samples > 0
@@ -29,16 +35,27 @@ pub(super) async fn heard(db: &SqlitePool, id: &str, section: i64) -> anyhow::Re
                 .find(|(sample, _)| *sample + 2400 <= at)
                 .map_or(0, |x| x.1)
         };
-        if count == 0 {
+        let skip = if start == 0 {
+            0
+        } else {
+            // Ignore a word straddling the seek and any uncertain partial prefix.
+            let Some((_, words)) = marks.iter().find(|(sample, _)| *sample >= start) else {
+                continue;
+            };
+            *words
+        };
+        if count <= skip {
             continue;
         }
         let spoken = script
             .split_whitespace()
             .take(count)
+            .skip(skip)
             .collect::<Vec<_>>()
             .join(" ");
         let mut claims = vec![];
         if complete
+            && start == 0
             && let Some(notes) = row
                 .get::<Option<&str>, _>("evidence")
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -56,7 +73,7 @@ pub(super) async fn heard(db: &SqlitePool, id: &str, section: i64) -> anyhow::Re
 impl Story {
     pub(super) async fn checkpoint(&self, db: &SqlitePool) -> anyhow::Result<()> {
         let (bytes, chars) = self.safe_prefix();
-        if self.precise
+        if self.render_first()
             || bytes == 0
             || chars == 0
             || self.script.is_empty()
@@ -77,7 +94,7 @@ impl Story {
         out: &Out,
         offset: i64,
     ) -> anyhow::Result<bool> {
-        if self.precise || offset < 0 {
+        if self.render_first() || offset < 0 {
             return Ok(false);
         }
         let row=sqlx::query("SELECT script,prefix_pcm,prefix_words,alignment,prefix_rest FROM parts WHERE job=? AND n=? AND prefix_voice=? AND prefix_pcm IS NOT NULL")

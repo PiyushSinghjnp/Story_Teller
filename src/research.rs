@@ -39,39 +39,72 @@ async fn fetch(url: Url) -> Option<String> {
     let (_, bytes) = download(url, false).await?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !matches!(
+                    ip.octets(),
+                    [0 | 224..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, ..]
+                        | [192, 88, 99, ..]
+                        | [198, 18..=19, ..]
+                )
+        }
+        std::net::IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            // Global unicast only. Exclude special use, 6to4 and documentation ranges.
+            (0x2000..=0x3fff).contains(&first)
+                && first != 0x2002
+                && !(first == 0x2001 && (second < 0x200 || second == 0xdb8))
+                && !(first == 0x3fff && second < 0x1000)
+        }
+    }
+}
 async fn download(url: Url, asset: bool) -> Option<(String, Vec<u8>)> {
-    let host = url.domain()?;
-    let addr = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, 443)))
-        .await
-        .ok()?
-        .ok()?
-        .find(|a| match a.ip() {
-            std::net::IpAddr::V4(ip) => {
-                !ip.is_private()
-                    && !ip.is_loopback()
-                    && !ip.is_link_local()
-                    && !ip.is_documentation()
-                    && !matches!(
-                        ip.octets(),
-                        [0 | 224..=255, ..]
-                            | [100, 64..=127, ..]
-                            | [192, 0, ..]
-                            | [192, 88, 99, ..]
-                            | [198, 18..=19, ..]
-                    )
-            }
-            _ => false,
-        })?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .resolve(host, addr)
-        .https_only(true)
-        .user_agent("Katha/0.1 (personal reading assistant; Windows)")
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
-    let mut r = client.get(url).send().await.ok()?;
+    let (mime, bytes, _) = retrieve(url, asset).await?;
+    Some((mime, bytes))
+}
+async fn retrieve(mut url: Url, asset: bool) -> Option<(String, Vec<u8>, Url)> {
+    let mut hops = 0;
+    let mut r = loop {
+        let host = url.domain()?;
+        let addr =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, 443)))
+                .await
+                .ok()?
+                .ok()?
+                .find(|a| public_ip(a.ip()))?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(host, addr)
+            .https_only(true)
+            .user_agent("Katha/0.1 (personal reading assistant; Windows)")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .ok()?;
+
+        let response = client.get(url.clone()).send().await.ok()?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break response;
+        }
+        if asset || hops >= 4 {
+            return None;
+        }
+        let next = url
+            .join(response.headers().get("location")?.to_str().ok()?)
+            .ok()?;
+        if next.as_str().len() > 2048 || publisher(&next)? != publisher(&url)? {
+            return None;
+        }
+        hops += 1;
+        url = next;
+    };
     let mime = r
         .headers()
         .get("content-type")?
@@ -116,7 +149,7 @@ async fn download(url: Url, asset: bool) -> Option<(String, Vec<u8>)> {
         }
         bytes.extend_from_slice(&chunk)
     }
-    Some((mime, bytes))
+    Some((mime, bytes, url))
 }
 fn clean(el: scraper::ElementRef<'_>) -> String {
     el.text()
@@ -387,9 +420,10 @@ async fn read_page(
     let mut url = Url::parse(row["url"].as_str()?).ok()?;
     url.set_fragment(None);
     publisher(&url)?;
-    let (mime, bytes) = tokio::time::timeout(Duration::from_secs(7), download(url.clone(), false))
+    let (mime, bytes, url) = tokio::time::timeout(Duration::from_secs(7), retrieve(url, false))
         .await
         .ok()??;
+    row["url"] = json!(url.as_str());
     if mime == "application/pdf" {
         row["evidence"] = json!(pdf::read(bytes, &keys).await?);
         row["edition"] = json!("PDF · page numbers in excerpts");
@@ -632,11 +666,15 @@ fn direct_search_links() {
     assert!(readable(&page));
 }
 fn rss(xml: &str) -> Vec<Value> {
-    xml.split("<item>").skip(1).take(12).filter_map(|item|{
-        let item=item.split_once("</item>")?.0;
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return vec![];
+    };
+    doc.descendants().filter(|n|n.has_tag_name("item")).take(12).filter_map(|item|{
         let field=|name:&str|{
-            let raw=item.split_once(&format!("<{name}>"))?.1.split_once(&format!("</{name}>"))?.0;
-            Some(clean(Html::parse_fragment(raw).root_element()))
+            let node=item.children().find(|n|n.has_tag_name(name))?;
+            let raw=node.descendants().filter(|n|n.is_text()).filter_map(|n|n.text()).collect::<String>();
+            if name=="link"{return Some(raw.trim().to_owned())}
+            Some(clean(Html::parse_fragment(&raw).root_element()))
         };
         let url=Url::parse(&field("link")?).ok()?;
         publisher(&url)?;
@@ -764,4 +802,22 @@ fn rss_excludes_wikipedia() {
         rss(&xml.replace("en.wikipedia.org", "example.com")).len(),
         1
     );
+}
+
+#[test]
+fn rss_and_ip_regressions() {
+    let xml = r#"<rss><item id="1"><title lang="en"><![CDATA[A story]]></title><link>https://example.com/story</link><description><![CDATA[<b>A long enough description of the entire account</b>]]></description></item></rss>"#;
+    assert_eq!(rss(xml)[0]["title"], "A story");
+    for addr in [
+        "::1",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "fc00::1",
+        "2001:db8::1",
+        "2002:7f00:1::",
+        "127.0.0.1",
+    ] {
+        assert!(!public_ip(addr.parse().unwrap()));
+    }
+    assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
 }

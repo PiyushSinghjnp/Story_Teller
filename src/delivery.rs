@@ -98,12 +98,12 @@ impl Story {
         self.reading.as_ref().is_some_and(|r| !r.rest.is_empty())
     }
     pub(super) fn release(&mut self, out: &Out, ms: u128) -> anyhow::Result<()> {
+        if self.render_first() {
+            return Ok(());
+        }
         let Some(r) = self.reading.as_mut() else {
             return Ok(());
         };
-        if self.precise {
-            return Ok(());
-        }
         // Authorize only a bounded lead beyond the most recent aligned
         // transcript. Stop releasing immediately on a jump to another line.
         if r.examined != self.words.len() {
@@ -112,6 +112,17 @@ impl Story {
             if (r.opened || starts_with_script(&r.passage, spoken))
                 && let Some(rest) = timing::continuation(&r.passage, spoken)
             {
+                // Avoid leaving only the last word of a sentence for a retry.
+                // The provider often drops an isolated auxiliary at the start.
+                if !rest.is_empty()
+                    && rest
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|word| word.ends_with(['।', '!', '?', '.']))
+                    && rest.split_whitespace().count() > 1
+                {
+                    return Ok(());
+                }
                 r.opened = true;
                 r.aligned = r.examined;
                 r.audio_limit = self.pcm.len() + 14400;
@@ -126,13 +137,18 @@ impl Story {
     }
     fn emit_pending(&mut self, out: &Out, ms: u128, limit: usize) -> anyhow::Result<()> {
         let r = self.reading.as_mut().unwrap();
-        for bytes in self.pcm[r.sent..limit].chunks(14400) {
+        // Keep the full section for verification and future replay.
+        // Skipping samples is not playback. Advance sent only after a packet
+        // reaches the outbound queue so an inaudible mismatch can roll back.
+        let mut start = r.sent.max(self.seek_samples.saturating_mul(2)).min(limit);
+        for bytes in self.pcm[start..limit].chunks(14400) {
             self.seq += 1;
             send(
                 out,
-                json!({"pcm":B64.encode(bytes),"seq":self.seq,"gen":self.generation,"ms":ms,"job":self.id,"section":self.n,"base":r.sent/2}),
+                json!({"pcm":B64.encode(bytes),"seq":self.seq,"gen":self.generation,"ms":ms,"job":self.id,"section":self.n,"base":start/2}),
             )?;
-            r.sent += bytes.len();
+            start += bytes.len();
+            r.sent = start;
         }
         Ok(())
     }
@@ -164,6 +180,46 @@ impl Story {
             self.pcm.truncate(r.bytes);
         }
     }
+    pub(super) async fn reject_reading(
+        &mut self,
+        db: &SqlitePool,
+        out: &Out,
+    ) -> anyhow::Result<()> {
+        self.sent_at = None;
+        self.last_audio = None;
+        self.rollback_pending();
+        self.script.clear();
+        if self.retry < 2 {
+            self.refresh_tool = true;
+            self.retry += 1;
+            event(
+                db,
+                "audio",
+                "rejected unrelated reading",
+                &self.model,
+                &self.id,
+            )
+            .await;
+            send(
+                out,
+                json!({"preparing":true,"notice":"Recovering narration…"}),
+            )?;
+        } else if self.can_resume && !self.reconnect_tried {
+            self.reconnect_tried = true;
+            event(
+                db,
+                "story",
+                "recover rejected stream",
+                &self.model,
+                &self.id,
+            )
+            .await;
+            anyhow::bail!("Disconnected")
+        } else {
+            self.pause_recovery(db, out).await?;
+        }
+        Ok(())
+    }
     // Consume only output correlated to this passage. Never resend audio
     // already released to the browser. Final verification covers all spans.
     pub(super) async fn advance_reading(
@@ -175,7 +231,8 @@ impl Story {
             return Ok(false);
         };
         // Precise mode verifies the complete section before any playback.
-        if self.precise && r.rest.is_empty() {
+        let silent = self.pcm.len() == r.bytes;
+        if self.precise && !silent && r.rest.is_empty() {
             return Ok(false);
         }
         let matched = timing::matches(&r.passage, &self.words[r.text..]);
@@ -201,42 +258,12 @@ impl Story {
             )
             .await;
         }
-        if !released && !matched && tail.is_none() {
+        if silent || (!released && !matched && tail.is_none()) {
             self.reading = Some(r);
-            self.rollback_pending();
-            self.script.clear();
-            if self.retry < 2 {
-                self.refresh_tool = true;
-                self.retry += 1;
-                event(
-                    db,
-                    "audio",
-                    "rejected unrelated reading",
-                    &self.model,
-                    &self.id,
-                )
-                .await;
-                send(
-                    out,
-                    json!({"preparing":true,"notice":"Recovering narration…"}),
-                )?;
-            } else if self.can_resume && !self.reconnect_tried {
-                self.reconnect_tried = true;
-                event(
-                    db,
-                    "story",
-                    "recover rejected stream",
-                    &self.model,
-                    &self.id,
-                )
-                .await;
-                anyhow::bail!("Disconnected")
-            } else {
-                self.pause_recovery(db, out).await?;
-            }
+            self.reject_reading(db, out).await?;
             return Ok(true);
         }
-        if !self.precise && r.sent < self.pcm.len() {
+        if !self.render_first() && r.sent < self.pcm.len() {
             r.opened = true;
             self.reading = Some(r);
             self.emit_pending(out, 0, self.pcm.len())?;
@@ -260,8 +287,13 @@ impl Story {
         self.script.clear();
         Ok(true)
     }
-    async fn pause_recovery(&mut self, db: &SqlitePool, out: &Out) -> anyhow::Result<()> {
+    pub(super) async fn pause_recovery(
+        &mut self,
+        db: &SqlitePool,
+        out: &Out,
+    ) -> anyhow::Result<()> {
         self.interrupted = true;
+        self.direct_reading = false;
         self.parked = self.waiting.take();
         self.script.clear();
         sqlx::query("UPDATE jobs SET paused=1 WHERE id=? AND status!='cancelled'")
