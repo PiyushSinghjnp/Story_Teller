@@ -14,15 +14,19 @@ For a coordinated draft, the writer assigns relative scene weights and distribut
 
 The writer can reuse recent public scripture or mythology evidence from an approved story when the source, request, brief, language and duration match exactly. The maximum age is 24 hours from original job creation. Reused sources cannot refresh that window. Documents and fiction are excluded. A match avoids another search but still requires a fresh review.
 
+For a long fiction draft, the editor receives only the paragraphs it may change and read-only context for each. It can correct mixed scripts, remove an event told twice or replace a recap with the next action. A change outside the allowed positions invalidates the edit. Missing detail can be written into specific gaps between actions. The writer runs repetition and duration checks again before the final continuity review. These edits never run on a word-for-word reading or change an already published story.
+
 ## Continuous playback
 
 Continuous is the default for new requests. A saved Precise Duration preference and existing jobs keep their original modes. During preparation the screen shows the section being recorded. The wait can take as long as the story or longer.
 
-1. Verify each recording against the approved manuscript before releasing any story audio. A recovery attempt can run without interrupting audible narration. On resume, check the voice, section sequence, sample counts and recording lengths again. Record missing sections before starting playback.
-2. Measure the complete recording, apply at most ten percent tempo correction with pitch preservation, and send the section start times and measured duration to the browser. Use the reported time for playback progress.
+1. Verify each recording against the approved manuscript before releasing any story audio. In Continuous mode, wait for the provider turn to finish before rejecting a divergent opening. An early retry can interrupt the current take and mix late packets into the retry. A partial take must match the entire spoken prefix before the narrator can pick up at the missing text. On resume, check the voice, section sequence, sample counts and recording lengths again. Record missing sections before starting playback.
+2. Measure the complete recording, apply at most ten percent tempo correction with pitch preservation, and send the section start times and measured duration to the browser. Use the reported time for playback progress. A worker adjusts the tempo while the session continues to receive microphone input. Pausing or seeking discards any outstanding result from the previous playback position.
 3. Send about twenty seconds of audio ahead of the listening position. The worklet plays adjacent sections from the same queue. Keep listening for commands without lowering the volume or pausing on ambient sound. An explicit pause flushes the buffer. Resume at the last sample reported as played.
 4. During a voice service outage, the local server keeps sending prepared audio and handles Pause and Resume. A brief browser socket outage can use the remaining device buffer. Once reconnected, validate the job, voice and timing and send the next packet after the buffered position. Only the heard position updates History.
 5. At the end, wait for the worklet to drain and the device latency to clear before acknowledging the last packet. Do not ask the listener to continue. Closing the tab, browser audio suspension, an explicit sleep timer or an outage longer than the local buffer can still interrupt playback.
+
+History reports drafted scenes, published sections, verified recordings for the selected voice and the heard cursor separately. A listener can rejoin preparation before the first section is published. Rejoining uses the existing job. Only an explicit replay of a finished story starts a new listening pass from zero.
 
 ## Playback recovery
 

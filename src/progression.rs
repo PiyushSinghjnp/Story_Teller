@@ -38,6 +38,80 @@ pub(super) fn repeat_locations(lines: &[String]) -> std::collections::BTreeSet<u
     }
     locations
 }
+// Short overlaps can be a legitimate reference to an earlier scene. Give
+// the editor the two paragraph positions, without deleting either one.
+pub(super) fn recurring_phrases(lines: &[&str]) -> Vec<[usize; 2]> {
+    let mut first = std::collections::HashMap::new();
+    let mut pairs = std::collections::BTreeSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        for phrase in words(line).windows(6) {
+            let prior = *first.entry(phrase.join(" ")).or_insert(i);
+            if prior != i {
+                pairs.insert([prior + 1, i + 1]);
+            }
+        }
+    }
+    pairs.into_iter().take(40).collect()
+}
+
+// An editor can prefix its correction with a paraphrase of the preceding
+// sentence. Require substantial matching text on both sides of the change.
+// Keep dialogue, quantities and changes in polarity for human/model review.
+fn copied_transition(first: &str, second: &str) -> bool {
+    let a = words(first);
+    let b = words(second);
+    if a.len().min(b.len()) < 12
+        || a.len().abs_diff(b.len()) > 4
+        || a[..5] != b[..5]
+        || a[a.len() - 4..] != b[b.len() - 4..]
+        || [first, second].iter().any(|s| {
+            s.contains(['“', '”', '"', '‘', '’', '?', '!']) || s.chars().any(char::is_numeric)
+        })
+        || a.iter().chain(&b).any(|s| {
+            matches!(
+                s.as_str(),
+                "no" | "never" | "not" | "ना" | "न" | "नहीं" | "मत"
+            )
+        })
+    {
+        return false;
+    }
+    // The two matching ends alone cannot justify dropping a sentence.
+    let common = a.windows(3).collect::<HashSet<_>>();
+    let matches = b
+        .windows(3)
+        .filter(|phrase| common.contains(phrase))
+        .count();
+    matches * 5 >= (a.len().max(b.len()) - 2) * 2
+}
+
+pub(super) fn clean_transitions(text: &str) -> String {
+    let mut last = "";
+    let mut output = String::with_capacity(text.len());
+    for paragraph in text.lines() {
+        let mut line = paragraph;
+        if !last.is_empty()
+            && let Some((head, rest)) = paragraph
+                .split_inclusive(['।', '॥', '!', '?', '.'])
+                .next()
+                .map(|head| (head, &paragraph[head.len()..]))
+            && !rest.trim().is_empty()
+            && copied_transition(last, head)
+        {
+            line = rest.trim_start();
+        }
+        if let Some(tail) = line
+            .split_inclusive(['।', '॥', '!', '?', '.'])
+            .rfind(|s| !s.trim().is_empty())
+        {
+            last = tail;
+        }
+        output.push_str(line);
+        output.push('\n');
+    }
+    output.trim().to_owned()
+}
+
 // Only propose removal of a whole interior sentence when a contiguous
 // twelve-word phrase already appeared and covers most of the sentence.
 // The result still requires length, continuity and evidence checks.
@@ -133,25 +207,48 @@ fn lead_recap(line: &str, prior: &HashSet<String>) -> bool {
                     || echoes(line, &old.join(" ")))
         })
 }
+// A single changed name, number or negation can describe a new event.
+// Only discard a near match when the difference is grammatical or emphatic
+// and all the remaining words still match in order.
 fn near(line: &str, others: &HashSet<String>) -> bool {
     let tokens = line.split_whitespace().collect::<Vec<_>>();
-    tokens.len() >= 6
-        && others.iter().any(|other| {
-            let mut other = other.split_whitespace();
-            let mut changes = 0;
-            for token in &tokens {
-                let Some(word) = other.next() else {
-                    return false;
-                };
-                if word != *token {
-                    changes += 1;
-                    if changes > 1 {
-                        return false;
-                    }
+    if tokens.len() < 6 {
+        return false;
+    }
+    others.iter().any(|other| {
+        let mut prior = other.split_whitespace();
+        for (i, &word) in tokens.iter().enumerate() {
+            let Some(old) = prior.next() else {
+                return false;
+            };
+            if old == word {
+                continue;
+            }
+            let tail = &tokens[i + 1..];
+            let emphasis = |w: &str| {
+                matches!(w, "सचमुच" | "वाकई" | "वाक़ई" | "really" | "indeed")
+                    || (w == "कभी" && tokens[i..].contains(&"नहीं"))
+            };
+            if i > 0 && !tail.is_empty() {
+                if emphasis(old) && prior.clone().eq(tokens[i..].iter().copied()) {
+                    return true;
+                }
+                if tokens.len() > 6
+                    && emphasis(word)
+                    && std::iter::once(old)
+                        .chain(prior.clone())
+                        .eq(tail.iter().copied())
+                {
+                    return true;
                 }
             }
-            other.next().is_none()
-        })
+            let article = |w: &str| matches!(w, "a" | "an" | "the");
+            let postposition = |w: &str| matches!(w, "का" | "की" | "के" | "में");
+            return ((article(old) && article(word)) || (postposition(old) && postposition(word)))
+                && prior.eq(tail.iter().copied());
+        }
+        prior.next().is_none()
+    })
 }
 impl History {
     pub(super) fn from_parts(parts: &[(String, i64)]) -> Self {
@@ -713,7 +810,31 @@ impl History {
 mod tests {
     use super::*;
     #[test]
+    fn one_emphatic_word_does_not_hide_a_recap_or_erase_a_new_event() {
+        let first = "अब खिड़की अनजाने में नहीं खुलती थी।";
+        let second = "अब खिड़की कभी अनजाने में नहीं खुलती थी।";
+        let next = "मीरा ने दरवाज़े का ताला भी बदल दिया।";
+        let h = History::default();
+        for (start, repeat) in [(first, second), (second, first)] {
+            let draft = format!("{start} {repeat} {next}");
+            assert!(h.repeated(&draft));
+            assert_eq!(h.fresh_draft(&draft), format!("{start} {next}"));
+            let previous = History::from_parts(&[(start.to_owned(), 0)]);
+            assert_eq!(previous.fresh_draft(&format!("{repeat} {next}")), next);
+        }
+        for draft in [
+            "आज वह खिड़की अनजाने में खुलती थी। आज वह खिड़की अनजाने में नहीं खुलती थी।",
+            "मीरा ने वहाँ दो ताले खरीदे थे। मीरा ने वहाँ तीन ताले खरीदे थे।",
+            "Ravi opened the window in the hall. Meera opened the window in the hall.",
+            "The window was open in the evening. The window was shut in the evening.",
+            "The window in the attic was open. The window in the attic was not open.",
+        ] {
+            assert!(!h.repeated(draft));
+            assert_eq!(h.fresh_draft(draft), draft);
+        }
+    }
 
+    #[test]
     fn twelve_words_are_not_a_duplicate_of_their_own_sentence() {
         let line = "one two three four five six seven eight nine ten eleven twelve.";
         assert!(repeat_locations(&[line.to_owned()]).is_empty());

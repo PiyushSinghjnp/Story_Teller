@@ -113,11 +113,15 @@ Headless Chromium uses silent virtual input and muted output. The test types the
 
 For an uninterrupted test with real providers, set Playback to Continuous. In the same opt-in test environment, run `node tests/live20.mjs --long-fiction` for a new 20-minute Hindi story. To check a reading of your own authorized text, set `KATHA_TEST_DOCUMENT` to its UTF-8 file path and run `node tests/live20.mjs --read-test-document`. Use `--spoken` with `KATHA_PAUSE_WAV` and `KATHA_RESUME_WAV` pointing to voice command files for the one-minute pause test. These checks use provider quota. Set `KATHA_PORT` to the active server port if you changed it from 9147.
 
+To test recording and playback separately from writing, use an isolated test profile with a uniquely titled, unplayed 20-minute Continuous story, a reviewed manuscript and at least one section left to record. Set `KATHA_TEST_JOB` to its job ID and run `node tests/live20.mjs --saved-fiction`. The test opens **Prepare audio** or **Resume recording** in History and uses the selected Gemini model. It keeps the story and recording, advances the listening position and checks that no new job was submitted. This mode uses Gemini quota and does not require another NVIDIA writing request.
+
 ### Interrupted narration and retry
 
 Say “थोड़ा रुको” or ask a question. To continue, say “जहाँ रुके थे वहीं से आगे सुनाओ”. The application saves the latency-adjusted playback cursor. Migration 0005 adds storage for interrupted assistant audio and the aligned output transcript prefix. The private story database removes those fields after a complete reading or story deletion. They contain no microphone samples. Replay stays with the voice model that generated the audio.
 
 With an aligned prefix, Katha replays only its unplayed samples and requests the remaining text. Word boundaries are approximate. When recovery is unavailable Katha discloses the section restart. A clearly missing ending gets one continuation attempt. An empty or implausibly short reading without a matching prefix gets one retry, then pauses if still unusable. Transcript matching cannot certify verbatim delivery or undo a mismatch already heard.
+
+For a Continuous story, History distinguishes writing from recording and listening. **Resume preparation** rejoins a queued or writing story, even before any sections have been published. **Prepare audio** records the reviewed story. **Resume recording** reuses verified sections for the selected voice. Playback starts automatically once all sections are verified. **Resume** continues from the last heard position, and **Play again** starts a finished story from the beginning.
 
 When a writer stops, open History and choose **Retry writing**. The selected writer must match the job and the time limit must cover the original request. Completed sections stay saved. Cancelled jobs cannot be requeued. Retrying may use quota.
 

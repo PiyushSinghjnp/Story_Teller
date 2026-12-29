@@ -238,6 +238,10 @@ impl Story {
         let matched = timing::matches(&r.passage, &self.words[r.text..]);
         let mut tail = if matched {
             None
+        } else if self.continuous {
+            // A four-word streaming anchor cannot certify a recording.
+            // Keep a partial take only if its entire prefix matches.
+            timing::remaining(&r.passage, &self.words[r.text..])
         } else {
             timing::continuation(&r.passage, &self.words[r.text..])
         };

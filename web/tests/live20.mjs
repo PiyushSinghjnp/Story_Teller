@@ -8,7 +8,13 @@ if (supplied)
     process.env.KATHA_TEST_DOCUMENT,
     "Provide an authorized Hindi test text for the 20-minute best-effort reading",
   );
-const longFiction = process.argv.includes("--long-fiction");
+const savedFiction = process.argv.includes("--saved-fiction");
+if (savedFiction)
+  assert(
+    process.env.KATHA_TEST_JOB && !supplied,
+    "Set KATHA_TEST_JOB to a fresh test recording in an isolated profile",
+  );
+const longFiction = savedFiction || process.argv.includes("--long-fiction");
 const uninterrupted =
   supplied || longFiction || process.argv.includes("--uninterrupted");
 const spoken = process.argv.includes("--spoken");
@@ -41,6 +47,7 @@ const api = (op, id) =>
     { op, id },
   );
 let device, job, started;
+let previouslyRecorded = 0;
 const button = (name) => page.getByRole("button", { name, exact: true });
 // Feed a real utterance through the same capture node used by the browser.
 // Never send a synthetic transcript or inject a provider tool event.
@@ -286,26 +293,66 @@ try {
   device = p.device;
   console.log(p.voice, p.writer, p.limit, p.precise, p.continuous);
   if (uninterrupted) assert(p.continuous, "Choose Continuous playback");
-  assert(p.google && p.nvidia && p.limit >= minutes && !p.precise);
-  const before = new Set((await api("history")).map((x) => x[0]));
-  await button("Start Live Voice Call").click();
+  assert(
+    p.google && (savedFiction || p.nvidia) && p.limit >= minutes && !p.precise,
+  );
+  const initial = await api("history");
+  const before = new Set(initial.map((x) => x[0]));
+  if (savedFiction) {
+    const row = initial.find((x) => x[0] === process.env.KATHA_TEST_JOB);
+    assert(
+      row &&
+        row[2] === "ready" &&
+        row[3] === 0 &&
+        row[4] === 0 &&
+        row[5] === minutes &&
+        row[8] === minutes &&
+        row[11]?.continuous &&
+        row[11].recorded >= 0 &&
+        row[11].recorded < minutes,
+      "Expected an unplayed 20-minute Continuous story with audio to prepare",
+    );
+    assert.equal(
+      initial.filter((x) => x[1] === row[1]).length,
+      1,
+      "Use an isolated, uniquely titled test story",
+    );
+    job = row[0];
+    previouslyRecorded = row[11].recorded;
+    await button("History").click();
+    const story = page.getByRole("article").filter({
+      has: page.getByRole("heading", { name: row[1], exact: true }),
+    });
+    await page.evaluate(() => {
+      window.metrics.request = performance.now();
+    });
+    await story
+      .getByRole("button", {
+        name: previouslyRecorded ? "Resume recording" : "Prepare audio",
+        exact: true,
+      })
+      .click();
+  } else {
+    await button("Start Live Voice Call").click();
+  }
   await page.waitForFunction(() => window.metrics.ready > 0, null, {
     timeout: 30000,
   });
   started = performance.now();
-  await prompt(
-    supplied
-      ? "मेरा संलग्न दस्तावेज़ हिंदी में बीस मिनट में ज्यों का त्यों पढ़कर सुनाओ।"
-      : longFiction
-        ? "मुझे बीस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। मीरा पहाड़ पर बादलों के बीच एक बंद डाकघर की खिड़की खुली देखती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
-        : ten
-          ? "मुझे दस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। शुरुआत में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
-          : questionTest
-            ? "मुझे एक मिनट की मौलिक कहानी हिंदी में सुनाओ। पहले वाक्य में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। कहानी का पूरा अंत हो।"
-            : fiction
-              ? "एक मिनट की मौलिक कहानी सुनाओ, सोने से पहले एक बच्चे और बादल की कहानी हिन्दी में।"
-              : "कथा, मुझे शिव पुराण से शिवलिंग की उत्पत्ति की पूरी कथा हिन्दी में बीस मिनट में सुनाओ, बिल्कुल एक अच्छे कथावाचक की तरह।",
-  );
+  if (!savedFiction)
+    await prompt(
+      supplied
+        ? "मेरा संलग्न दस्तावेज़ हिंदी में बीस मिनट में ज्यों का त्यों पढ़कर सुनाओ।"
+        : longFiction
+          ? "मुझे बीस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। मीरा पहाड़ पर बादलों के बीच एक बंद डाकघर की खिड़की खुली देखती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
+          : ten
+            ? "मुझे दस मिनट की एक मौलिक रोमांचक कहानी हिंदी में सुनाओ। शुरुआत में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। रहस्य धीरे धीरे खुले और कहानी का पूरा अंत हो।"
+            : questionTest
+              ? "मुझे एक मिनट की मौलिक कहानी हिंदी में सुनाओ। पहले वाक्य में मीरा को एक नीले बादल से एक चिट्ठी मिलती है। कहानी का पूरा अंत हो।"
+              : fiction
+                ? "एक मिनट की मौलिक कहानी सुनाओ, सोने से पहले एक बच्चे और बादल की कहानी हिन्दी में।"
+                : "कथा, मुझे शिव पुराण से शिवलिंग की उत्पत्ति की पूरी कथा हिन्दी में बीस मिनट में सुनाओ, बिल्कुल एक अच्छे कथावाचक की तरह।",
+    );
   let question = 0,
     answer = 0,
     resumed = false,
@@ -322,7 +369,9 @@ try {
       answerGap: (performance.now() - window.metrics.lastAnswer) / 1000,
       gap: (performance.now() - window.metrics.last) / 1000,
     }));
-    if (m.job && !before.has(m.job)) job = m.job;
+    if (savedFiction && m.job)
+      assert.equal(m.job, job, "History opened a different story");
+    if (!savedFiction && m.job && !before.has(m.job)) job = m.job;
     if (m.events.length) console.log(JSON.stringify(m.events));
     if (elapsed() - lastReport >= 15 || m.events.length) {
       const row = job && (await api("history")).find((x) => x[0] === job);
@@ -499,6 +548,7 @@ try {
   });
   const saved = (await api("history")).find((x) => x[0] === job);
   console.log("end", elapsed(), {
+    previouslyRecorded,
     savedSection: saved?.[3],
     savedOffset: saved?.[4],
     question,
@@ -515,7 +565,8 @@ try {
   if (p.continuous) {
     check(
       summary.playbackStarts === minutes &&
-        summary.verifiedBeforeFirst === minutes,
+        summary.verifiedBeforeFirst + previouslyRecorded === minutes &&
+        (!savedFiction || saved?.[11]?.recorded === minutes),
       "Playback started before the full recording was verified",
     );
     check(
@@ -583,14 +634,24 @@ try {
     "Duration missed the ten percent tolerance",
   );
   check(
-    !summary.unverified && summary.verified >= minutes,
+    !summary.unverified && summary.verified + previouslyRecorded >= minutes,
     "Transcript verification failed",
   );
   check(summary.maxGapMs <= 150, "Playback gap exceeded 150 ms");
-  check(
-    Number.isFinite(summary.ackMs) && summary.ackMs < 2000,
-    "Spoken acknowledgement missed the two-second target",
-  );
+  if (savedFiction) {
+    check(
+      !summary.other,
+      "Unrequested conversational audio during a saved recording",
+    );
+    check(
+      (await api("history")).every((row) => before.has(row[0])),
+      "A saved story was submitted again",
+    );
+  } else
+    check(
+      Number.isFinite(summary.ackMs) && summary.ackMs < 2000,
+      "Spoken acknowledgement missed the two-second target",
+    );
   if (!p.continuous)
     check(
       summary.firstMs < 15000,
@@ -603,7 +664,7 @@ try {
 } finally {
   if (await button("End call").isVisible()) await button("End call").click();
   await page.waitForTimeout(750);
-  if (job) {
+  if (job && !savedFiction) {
     const row = (await api("history")).find((x) => x[0] === job);
     if (
       row &&

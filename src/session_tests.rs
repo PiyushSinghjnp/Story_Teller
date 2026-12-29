@@ -219,6 +219,50 @@ async fn silent_mic_does_not_park_an_active_reading() {
     assert!(!s.recovery_boundary(&boundary));
 }
 #[tokio::test]
+async fn continuous_retry_waits_for_the_turn_and_rejects_a_false_tail_anchor() {
+    let db = delivery_db().await;
+    let (out, mut rx) = mpsc::channel(16);
+    let (priority, _prx) = mpsc::channel(8);
+    let mut s = Story {
+        id: "probe".into(),
+        continuous: true,
+        direct_reading: true,
+        model: FOUR.into(),
+        ..Default::default()
+    };
+    let script = "उसने उनसे कुछ नहीं कहा और चुपचाप अपने रास्ते पर बढ़ती रही।";
+    s.script = script.into();
+    s.prepare_reading();
+    s.sent_at = None;
+    s.words = "उसne unse kuchh nahin kaha aur chupchaap apne".into();
+    s.pcm = vec![9; 96000];
+    assert!(s.wrong_opening());
+    s.check_delivery(&db, &out, &priority).await.unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(s.retry, 0);
+    s.words.push_str(" रास्ते पर बढ़ती रही।");
+    s.finish(&db, &out).await.unwrap();
+    assert!(s.pcm.is_empty() && s.words.is_empty() && s.refresh_tool);
+    assert_eq!((s.n, s.retry), (0, 1));
+    s.script = script.into();
+    assert_eq!(s.prepare_reading()["script"], script);
+    s.sent_at = None;
+    s.words = script.into();
+    s.pcm = vec![3; 96000];
+    s.finish(&db, &out).await.unwrap();
+    assert_eq!((s.n, s.retry), (1, 0));
+    let saved: Vec<u8> = sqlx::query_scalar("SELECT pcm FROM parts WHERE n=0 AND verified=1")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(saved, vec![3; 96000]);
+    while let Ok(B::Text(msg)) = rx.try_recv() {
+        let frame: Value = serde_json::from_str(&msg).unwrap();
+        assert!(frame.get("pcm").is_none() && frame["state"] != "Paused");
+    }
+}
+
+#[tokio::test]
 async fn divergent_opening_refreshes_before_reconnect() {
     let db = delivery_db().await;
     let (out, _rx) = mpsc::channel(8);
@@ -1463,6 +1507,64 @@ async fn continuous_renders_holes_before_any_playback_and_remembers_a_seek() {
 }
 
 #[tokio::test]
+async fn tempo_worker_yields_to_pause_and_cannot_leak_into_a_new_replay() {
+    let db = delivery_db().await;
+    sqlx::query("UPDATE jobs SET continuous=1,minutes=2,ratio=1.1")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE parts SET pcm=zeroblob(14400),samples=7200,verified=1,voice=?")
+        .bind(FOUR)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (out, mut rx) = mpsc::channel(16);
+    let (priority, _) = mpsc::channel(4);
+    let mut s = Story {
+        id: "probe".into(),
+        model: FOUR.into(),
+        continuous: true,
+        ..Default::default()
+    };
+    s.resume_continuous(&db, &out, 0, 0, false).await.unwrap();
+    s.pump(&db, &out).await.unwrap();
+    assert!(s.replay.as_ref().unwrap().fitting.is_some());
+    // Hold a result across the pause so the test is independent of CPU speed.
+    let (release, held) = tokio::sync::oneshot::channel();
+    s.replay.as_mut().unwrap().fitting = Some(tokio::spawn(async move { held.await.unwrap() }));
+    timeout(Duration::from_millis(200), s.pump(&db, &out))
+        .await
+        .unwrap()
+        .unwrap();
+    s.pause_continuous(&db, &out, &priority).await.unwrap();
+    assert!(s.replay.is_none() && s.cache_paused);
+    release.send(vec![9; 14400]).unwrap();
+    while let Ok(frame) = rx.try_recv() {
+        assert!(!frame.to_text().unwrap().contains("pcm"));
+    }
+    s.resume_saved_continuous(&db, &out).await.unwrap();
+    let mut samples = 0;
+    timeout(Duration::from_secs(4), async {
+        while samples < 7920 {
+            s.pump(&db, &out).await.unwrap();
+            while let Ok(frame) = rx.try_recv() {
+                let p: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if let Some(data) = p["pcm"].as_str() {
+                    let pcm = B64.decode(data).unwrap();
+                    assert!(pcm.iter().all(|&x| x == 0));
+                    assert_eq!(p["base"], samples);
+                    samples += pcm.len() / 2;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(samples, 7920);
+}
+
+#[tokio::test]
 async fn continuous_replay_holds_the_last_packet_until_device_drain_across_reconnect() {
     let db = delivery_db().await;
     sqlx::query("UPDATE jobs SET continuous=1,minutes=2")
@@ -1692,7 +1794,8 @@ async fn continuous_device_hears_one_story_through_noise_and_resumes_on_a_real_c
     timeout(Duration::from_secs(8),async {
         let d=delivery_db().await;
         sqlx::query("INSERT INTO devices(id,token) VALUES('phone','authorized')").execute(&d).await.unwrap();
-        sqlx::query("UPDATE jobs SET continuous=1,minutes=2").execute(&d).await.unwrap();
+        // Play again starts at zero even after the last sample was saved.
+        sqlx::query("UPDATE jobs SET continuous=1,minutes=2,section=1,offset=24000").execute(&d).await.unwrap();
         sqlx::query("UPDATE parts SET verified=1,pcm=zeroblob(48000),voice=?,samples=24000").bind(FOUR).execute(&d).await.unwrap();
         let a=App{db:d.clone(),c:reqwest::Client::new(),port:0,failures:Default::default(),pair:Default::default(),remote:String::new(),call:Arc::new(tokio::sync::Semaphore::new(1))};
         let (x,y)=tokio::io::duplex(65536);
@@ -1709,11 +1812,12 @@ async fn continuous_device_hears_one_story_through_noise_and_resumes_on_a_real_c
         assert!(receive(&mut peer).await["setup"].is_object());
         peer.send(wire(json!({"setupComplete":{}}))).await.unwrap();
         rx.recv().await.unwrap();
-        browser.send(json!({"resume":"probe"})).await.unwrap();
+        browser.send(json!({"resume":"probe","restart":true})).await.unwrap();
         let next=|frame:B|serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap();
         assert!(next(rx.recv().await.unwrap())["flush"]==true);
         let first=next(rx.recv().await.unwrap());
         assert_eq!(first["section"],0);
+        assert_eq!(first["base"],0);
         browser.send(json!({"job":"probe","section":0,"gen":first["gen"],"played":3500,"ack":1})).await.unwrap();
         for sc in [json!({"interrupted":true}),json!({"inputTranscription":{"text":"रुको मत","finished":true}}),json!({"turnComplete":true})]{
             peer.send(wire(json!({"serverContent":sc}))).await.unwrap();
@@ -1751,7 +1855,11 @@ async fn continuous_device_hears_one_story_through_noise_and_resumes_on_a_real_c
 #[tokio::test]
 async fn first_voice_packet_bypasses_busy_diagnostics_and_paused_render_never_leaks() {
     let db = delivery_db().await;
-    sqlx::query("UPDATE jobs SET continuous=1,minutes=2")
+    sqlx::query("UPDATE parts SET script='एक बार की बात है।' WHERE n=0")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET continuous=1,minutes=2,language='Hindi'")
         .execute(&db)
         .await
         .unwrap();
@@ -1824,11 +1932,15 @@ async fn first_voice_packet_bypasses_busy_diagnostics_and_paused_render_never_le
             }
         }
         let reading = receive(&mut peer).await;
+        let payload = reading["realtimeInput"]["text"].as_str().unwrap();
+        let passage: Value =
+            serde_json::from_str(payload.strip_prefix("KATHA_READING ").unwrap()).unwrap();
+        assert_eq!(passage["script"], "एक बार की बात है।");
         assert!(
-            reading["realtimeInput"]["text"]
+            passage["instruction"]
                 .as_str()
                 .unwrap()
-                .contains("opening")
+                .contains("Devanagari")
         );
         peer.send(wire(
             json!({"serverContent":{"inputTranscription":{"text":"थोड़ा रुको","finished":true}}}),

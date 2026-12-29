@@ -62,7 +62,7 @@ export class Call {
     public update: (data: Record<string, unknown>) => void,
     public resume = "",
     public test = false,
-    public mark = false,
+    public startAt: "saved" | "bookmark" | "start" = "saved",
   ) {}
   send(data: unknown) {
     if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(data));
@@ -417,7 +417,12 @@ export class Call {
           return;
         }
         if (this.resume && this.ctx.state === "running") {
-          this.send({ resume: this.resume, bookmark: this.mark });
+          this.send({
+            resume: this.resume,
+            bookmark: this.startAt === "bookmark",
+            restart: this.startAt === "start",
+          });
+          this.startAt = "saved";
           this.resume = "";
         }
       }
@@ -508,7 +513,7 @@ export class Call {
         } else {
           if ((this.renderingStory && this.cursor) || this.preparingJob) {
             this.resume = this.preparingJob || this.cursor!.job;
-            this.mark = false;
+            this.startAt = "saved";
           }
           this.flush();
           this.seq = 0;

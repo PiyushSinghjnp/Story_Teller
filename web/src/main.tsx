@@ -30,6 +30,20 @@ const voices = ["gemini-live-1", "gemini-4-live"];
 const names = ["Gemini Live 1", "Gemini 4 Live"];
 const clock = (s: number) =>
   Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+function playbackAction(row: any[]) {
+  const [, , status, n, pos, minutes, , , count, , , progress] = row;
+  if (status === "cancelled") return "";
+  if (progress?.continuous) {
+    if (["writing", "queued"].includes(status)) return "Resume preparation";
+    if (status === "failed") return "";
+    if (progress.ended) return "Play again";
+    if (!n && !pos && count) {
+      if (progress.recorded === minutes) return "Play";
+      return progress.recorded ? "Resume recording" : "Prepare audio";
+    }
+  }
+  return count ? "Resume" : "";
+}
 function ResearchSources({
   data,
 }: {
@@ -221,7 +235,11 @@ function App() {
       return false;
     }
   }
-  function start(id = "", test = false, mark = false) {
+  function start(
+    id = "",
+    test = false,
+    startAt: "saved" | "bookmark" | "start" = "saved",
+  ) {
     if (!paired || !prefs.google || !voices.includes(prefs.voice)) {
       settings();
       return;
@@ -230,7 +248,7 @@ function App() {
     S("");
     D({ state: "Connecting", muted: test, job: id });
     try {
-      call.current = new Call(update, id, test, mark);
+      call.current = new Call(update, id, test, startAt);
       void call.current.start();
     } catch {
       update({ ended: true, notice: "Web Audio unavailable" });
@@ -266,7 +284,9 @@ function App() {
       ))}
     </div>
   );
-  const recent = history.find((x) => x[2] !== "cancelled" && x[8]);
+  const recent = history.find(playbackAction);
+  const openStory = (row: any[]) =>
+    start(row[0], false, row[11]?.ended ? "start" : "saved");
   return (
     <main>
       <header>
@@ -303,6 +323,10 @@ function App() {
                     max={data.minutes}
                   />
                 </>
+              ) : data.state === "Preparing" &&
+                data.job &&
+                !data.durationSeconds ? (
+                <progress aria-label="Preparing story" />
               ) : (
                 data.job && (
                   <>
@@ -368,8 +392,8 @@ function App() {
               <AudioLines /> Start Live Voice Call
             </button>
             {recent ? (
-              <button className="link" onClick={() => start(recent[0])}>
-                Resume · {String(recent[1]).slice(0, 29)}{" "}
+              <button className="link" onClick={() => openStory(recent)}>
+                {playbackAction(recent)} · {String(recent[1]).slice(0, 29)}{" "}
                 <ChevronRight size={16} />
               </button>
             ) : (
@@ -669,8 +693,8 @@ function App() {
         )}
         {sheet === "History" &&
           (history.length ? (
-            history.map(
-              ([
+            history.map((row) => {
+              const [
                 id,
                 title,
                 status,
@@ -682,12 +706,46 @@ function App() {
                 count,
                 before,
                 bookmarkBefore,
-              ]) => (
+                progress,
+              ] = row;
+              const control = playbackAction(row);
+              const writing =
+                progress?.continuous && ["queued", "writing"].includes(status);
+              return (
                 <article key={id}>
                   <h3>{title}</h3>
                   <small>
-                    {status} · {count}/{min} sections ·{" "}
-                    {clock((before ?? n * 60) + pos / 24000)} estimated {error}{" "}
+                    {writing ? (
+                      <>
+                        {status === "queued" ? "Queued" : "Writing"}
+                        {progress.scenes
+                          ? " · " +
+                            progress.drafted +
+                            "/" +
+                            progress.scenes +
+                            " scenes drafted"
+                          : ""}
+                      </>
+                    ) : progress?.continuous && status === "ready" ? (
+                      <>
+                        {progress.ended
+                          ? "Finished"
+                          : progress.recorded === min
+                            ? "Ready to play"
+                            : "Story written"}{" "}
+                        · {progress.recorded}/{min} sections recorded
+                      </>
+                    ) : (
+                      <>
+                        {status} · {count}/{min} sections
+                      </>
+                    )}
+                    {!writing && (n || pos || !progress?.continuous)
+                      ? " · " +
+                        clock((before ?? n * 60) + pos / 24000) +
+                        " played"
+                      : ""}{" "}
+                    {error}{" "}
                     {mark &&
                       " · Bookmark " +
                         clock(
@@ -696,16 +754,15 @@ function App() {
                         )}
                   </small>
                   <div>
-                    <button
-                      disabled={!count || live || status === "cancelled"}
-                      onClick={() => start(id)}
-                    >
-                      Resume
-                    </button>
+                    {control && (
+                      <button disabled={live} onClick={() => openStory(row)}>
+                        {control}
+                      </button>
+                    )}
                     {mark && (
                       <button
                         disabled={live || status === "cancelled"}
-                        onClick={() => start(id, false, true)}
+                        onClick={() => start(id, false, "bookmark")}
                       >
                         From bookmark
                       </button>
@@ -731,8 +788,8 @@ function App() {
                     </button>
                   </div>
                 </article>
-              ),
-            )
+              );
+            })
           ) : (
             <p>Your stories will appear here.</p>
           ))}

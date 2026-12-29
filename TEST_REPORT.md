@@ -4,7 +4,7 @@ Local Windows host, stable Rust 1.101.0 for x86_64-pc-windows-gnu, Node 24, SQLi
 
 ## Reproduction
 
-Stop the local Katha instance before the release build and Playwright suite. The browser suite starts a temporary isolated data directory and binds port 9147. Do not run it while using a personal call.
+Stop the release executable before rebuilding it on Windows. The browser suite uses a temporary data directory and requests an available port with `KATHA_PORT=0`.
 
 ```powershell
 Set-Location D:\Story_App
@@ -329,3 +329,15 @@ Used the same command as the ten-minute test above, with the same configured pro
 - Added direct in-story question routing, early rejection of unrelated openings, a new recovery tool request and shorter first silent timeout. The separate one-minute test used node web/tests/live20.mjs --question with KATHA_LIVE_CHECK=yes. It confirmed NVIDIA delegation and an answer keyword, with two audio generations, 27.5 ms resume difference, one verified ending, 45 ms maximum gap and zero underruns. It missed first audio (21.481 s) and duration (50.56 s). The subsequent change discards late outgoing narration until the interrupted provider turn ends. The harness now requires one answer generation.
 - Repeated --question on the revised interruption boundary. The provider acknowledged at 629 ms and narration began at 11.973 s. NVIDIA delegation was observed. Exactly one answer generation contained the expected keyword. The same section resumed 1853 samples (77.2 ms) from the last observed position. One transcript-matched ending played with no underruns and a 45 ms maximum gap. The 60-second request rendered 39.57 seconds, so the harness exited 1. The later short-fiction pacing change requests only a missing middle from the editor when practical. It passed the local preservation test and has not been remeasured live.
 - Final checks passed with cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked (65 binary and eight integration tests passed, eight opt-in checks ignored), cargo build --release --locked, node --check web/tests/live20.mjs, npm.cmd run e2e (six passed), and node web/tests/recovery.mjs (both simulated voice configurations). These results do not establish a ten-minute live pass. The later recovery and answer changes have not had another long provider run.
+
+## 2026-12-29 · Hindi fiction and Continuous playback
+
+A saved 20-minute fiction draft passed NVIDIA review after removing a repeated sentence that differed by one emphatic word. The 3,284-word manuscript had 240 normalized sentences, zero exact duplicates and zero repeated 12-word spans. Those checks cannot rule out every semantic repetition.
+
+The initial Gemini 4 Live recording stopped during preparation of section 11. An opening arrived in mixed Devanagari and Romanized Hindi. Retrying on an incomplete transcript interrupted the provider and consumed the remaining attempts. Continuous mode now checks completed turns before retrying a mismatch. A separate regression covers rejection of a divergent opening even if the last four words match.
+
+In an isolated profile, the live Chromium check reused ten verified recordings after checking the concatenated text against the revised manuscript. Gemini 4 Live recorded the remaining ten sections. The first story audio arrived about 550 seconds after rejoining. All 20 sections played in order for 1,147.093 seconds (19:07.093), within 4.5% of the target. There was one ending, no manual continuation, no skipped or duplicate packets, no unsolicited audio and no buffer underrun or overrun. The largest measured delivery gap was 3 ms. The final saved position was sample 1,349,571 of 1,349,571 in section 20.
+
+During that long debug run, tempo adjustment delayed microphone processing and triggered 81 input drop notices. A subsequent change lets playback poll the tempo worker while serving microphone and control messages. A separate Chromium replay on the updated debug build used the same first two recordings, reached sample 1,510,874 of 1,510,874 in 117.161 seconds and logged zero input drops. Maximum playback gap was 2 ms. A deterministic test holds the worker across a pause and checks that its stale audio cannot enter resumed playback. These browser runs used muted output and silent virtual input. They did not measure physical microphone recognition.
+
+The final local checks passed with 149 Rust tests, 11 opt-in tests skipped, 20 audio tests and 10 Playwright tests. Formatting, Clippy with warnings denied, frontend lint, web build and Windows release build passed.

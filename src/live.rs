@@ -377,7 +377,13 @@ impl Story {
         out: &Out,
         priority: &mpsc::Sender<Message>,
     ) -> anyhow::Result<()> {
-        if self.active_reading() && !self.interrupted && !self.precise && self.wrong_opening() {
+        // Prepared audio cannot escape. Retrying mid-turn interrupts Live
+        // and lets late packets consume the following attempt.
+        if self.active_reading()
+            && !self.interrupted
+            && !self.render_first()
+            && self.wrong_opening()
+        {
             self.discard = true;
             return self.reject_reading(d, out).await;
         }
@@ -1135,11 +1141,12 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         s.invalidate();resume_due=None;command.clear();s.id=job.to_string();
         if let Some((n,off,precise,continuous))=sqlx::query_as::<_,(i64,i64,bool,bool)>("SELECT section,offset,precise,continuous FROM jobs WHERE id=? AND status!='cancelled'").bind(job).fetch_optional(d).await?{
-        let (n,off)=if let Some(start)=accepted_start{start}else if v["bookmark"]==true{
+        let restart=continuous && v["restart"]==true;
+        let (n,off)=if let Some(start)=accepted_start{start}else if restart{(0,0)}else if v["bookmark"]==true{
         let mark:Option<String>=sqlx::query_scalar("SELECT bookmark FROM jobs WHERE id=?").bind(job).fetch_one(d).await?;
         mark.and_then(|m|{let (n,o)=m.split_once(':')?;Some((n.parse().ok()?,o.parse().ok()?))}).unwrap_or((n,off))
         }else{(n,off)};
-        s.n=n;s.precise=precise;s.continuous=continuous;s.interrupted=false;s.cursor_floor=s.generation;s.reposition=v["bookmark"]==true;
+        s.n=n;s.precise=precise;s.continuous=continuous;s.interrupted=false;s.cursor_floor=s.generation;s.reposition=restart||v["bookmark"]==true;
         sqlx::query("UPDATE jobs SET paused=0 WHERE id=? AND status!='cancelled'").bind(job).execute(d).await?;
         if s.continuous {
             s.resume_continuous(d,out,n,off,false).await?;
@@ -1188,7 +1195,7 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         if s.refresh_deadline.is_some_and(|until| Instant::now()<until){continue}
         s.refresh_deadline=None;
-        let r=sqlx::query("SELECT status,error,minutes,paused,script,target_wpm,
+        let r=sqlx::query("SELECT status,error,minutes,paused,script,target_wpm,jobs.language,
         CASE WHEN json_extract(jobs.plan,'$.manuscriptVersion')=1 OR (jobs.verbatim=1 AND jobs.continuous=1) THEN
             (SELECT sum(p.target_words) FROM parts p WHERE p.job=jobs.id AND p.n>=parts.n)
         END AS words_left,(SELECT coalesce(sum(CASE WHEN prior.samples>0 THEN prior.samples/24000.0 ELSE 60.0 END),0.0) FROM parts prior WHERE prior.job=jobs.id AND prior.n<parts.n) AS before_seconds FROM jobs LEFT JOIN parts ON job=id AND n=? WHERE id=?").bind(s.n).bind(&s.id).fetch_optional(d).await?;
@@ -1249,7 +1256,11 @@ async fn session<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         // No synthetic listener utterance or new function ID. The open tool
         // still owns completion, interruption and cancellation.
         if more && (s.direct_reading || s.retry>0 || s.delivery_retry || s.reconnect_tried) {
-            let payload=format!("KATHA_READING {}",json!({"script":result["script"],"targetWpm":result["targetWpm"],"targetSeconds":result["targetSeconds"]}));
+            let mut passage=json!({"script":result["script"],"targetWpm":result["targetWpm"],"targetSeconds":result["targetSeconds"]});
+            if s.continuous && r.get::<&str,_>("language") == "Hindi" {
+                passage["instruction"]=json!("Read the script exactly once in Hindi. Keep Hindi words in Devanagari throughout, without Romanization, preamble or commentary.");
+            }
+            let payload=format!("KATHA_READING {passage}");
             priority.try_send(wire(json!({"realtimeInput":{"text":payload}})))?;
             event(d,"audio","direct script recovery",model,&s.id).await;
             continue
@@ -1738,6 +1749,8 @@ struct Replay {
     section: i64,
     offset: usize,
     chunk: Vec<u8>,
+    // Owned by this replay so a pause or seek drops the pending result.
+    fitting: Option<tokio::task::JoinHandle<Vec<u8>>>,
     due: Option<Instant>,
     allow_unverified: bool,
     ratio: f64,
@@ -1812,13 +1825,27 @@ impl Story {
         if r.end_seq.is_some() || r.due.is_some_and(|x| x > Instant::now()) {
             return Ok(());
         }
-        if r.chunk.is_empty() {
+        if let Some(task) = r.fitting.take() {
+            // Awaiting a busy worker inside the session select loop starves
+            // microphone input and pause commands during tempo correction.
+            if !task.is_finished() {
+                r.fitting = Some(task);
+                return Ok(());
+            }
+            r.chunk = task.await?;
+            self.generation += 1;
+        } else if r.chunk.is_empty() {
             let part=sqlx::query_as::<_,(Vec<u8>,bool)>("SELECT pcm,verified FROM parts JOIN jobs ON job=id WHERE job=? AND n=? AND voice=? AND pcm IS NOT NULL AND status!='cancelled'").bind(&self.id).bind(r.section).bind(&self.model).fetch_optional(d).await?;
             if let Some((pcm, ok)) = part
                 && (ok || r.allow_unverified)
             {
                 let ratio = r.ratio;
-                r.chunk = tokio::task::spawn_blocking(move || timing::fit(pcm, ratio)).await?;
+                let samples = pcm.len() / 2;
+                if timing::fitted_samples(samples, ratio) != samples {
+                    r.fitting = Some(tokio::task::spawn_blocking(move || timing::fit(pcm, ratio)));
+                    return Ok(());
+                }
+                r.chunk = pcm;
                 self.generation += 1;
             } else {
                 self.n = r.section;

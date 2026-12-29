@@ -624,3 +624,79 @@ test("a browser socket reconnect keeps queued samples and never restarts the cha
   ).toEqual([]);
   await page.getByLabel("End call").click();
 });
+
+test("history joins unfinished writing, distinguishes recordings and restarts only on Play again", async ({
+  page,
+}) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  await boot();
+  const db = new DatabaseSync(join(dir, "katha.sqlite"));
+  const messages = [];
+  try {
+    const plan = JSON.stringify({
+      partial: {
+        done: 8,
+        arc: { movements: Array.from({ length: 9 }, (_, i) => String(i)) },
+      },
+    });
+    db.prepare(
+      "INSERT INTO jobs(id,request,status,owner,lease,minutes,continuous,plan) VALUES ('unfinished','Mountain story','writing','fixture',unixepoch()+600,20,1,?)",
+    ).run(plan);
+    db.prepare(
+      "INSERT INTO jobs(id,request,status,minutes,continuous,offset,ratio) VALUES ('done','Old tale','ready',1,1,26400,1.1),('audio','First journey','ready',2,1,0,1)",
+    ).run();
+    db.exec(
+      "INSERT INTO parts(job,n,script,verified,samples,pcm,voice) SELECT 'done',0,'Finished.',1,24000,zeroblob(48000),voice FROM prefs; INSERT INTO parts(job,n,script,verified,samples,pcm,voice) SELECT 'audio',0,'Ready.',1,24000,zeroblob(48000),voice FROM prefs;INSERT INTO parts(job,n,script) VALUES('audio',1,'Ending.')",
+    );
+    await page.route("**/api", async (route) => {
+      if (route.request().postDataJSON().op !== "state")
+        return route.continue();
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), google: true, device: "test" },
+      });
+    });
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = async () => {
+        const c = new AudioContext();
+        await c.resume();
+        return c.createMediaStreamDestination().stream;
+      };
+    });
+    await page.routeWebSocket("**/live", (ws) => {
+      ws.onMessage((data) => {
+        if (typeof data === "string") messages.push(JSON.parse(data));
+      });
+      ws.send(JSON.stringify({ ready: true, state: "Listening" }));
+    });
+    await page.goto(url);
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    const writing = page
+      .getByRole("article")
+      .filter({ hasText: "Mountain story" });
+    await expect(writing).toContainText("8/9 scenes drafted");
+    await expect(
+      page.getByRole("article").filter({ hasText: "First journey" }),
+    ).toContainText("1/2 sections recorded");
+    await writing.getByRole("button", { name: "Resume preparation" }).click();
+    await expect
+      .poll(() => messages.filter((d) => d.resume))
+      .toEqual([
+        expect.objectContaining({ resume: "unfinished", restart: false }),
+      ]);
+    await page.getByRole("button", { name: "End call" }).click();
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    const done = page.getByRole("article").filter({ hasText: "Old tale" });
+    await expect(done).toContainText("Finished");
+    await done.getByRole("button", { name: "Play again" }).click();
+    await expect
+      .poll(() => messages.filter((d) => d.resume).at(-1))
+      .toMatchObject({ resume: "done", restart: true });
+    expect(messages.some((d) => d.text)).toBe(false);
+    await page.getByRole("button", { name: "End call" }).click();
+  } finally {
+    db.exec("DELETE FROM jobs WHERE id IN ('done','audio','unfinished')");
+    db.close();
+  }
+});
