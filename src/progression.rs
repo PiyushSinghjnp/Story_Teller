@@ -11,15 +11,25 @@ fn words(text: &str) -> Vec<String> {
 }
 // Return original paragraph indices for the same normalized spans used
 // by History. These are editorial candidates, never playback instructions.
-pub(super) fn repeat_locations(lines: &[String]) -> std::collections::BTreeSet<usize> {
-    let mut locations = std::collections::BTreeSet::new();
+pub(super) fn repeat_groups(
+    lines: &[String],
+) -> (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<usize>,
+) {
+    let mut original = std::collections::BTreeSet::new();
+    let mut later = std::collections::BTreeSet::new();
     let mut seen_sentences = std::collections::HashMap::new();
-    let mut seen_spans = std::collections::HashMap::new();
+    let mut seen_spans =
+        std::collections::HashMap::<String, std::ops::RangeInclusive<usize>>::new();
     let mut tokens = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         for sentence in sentences(line) {
-            if let Some(old) = seen_sentences.insert(sentence, index) {
-                locations.extend([old, index]);
+            if let Some(&old) = seen_sentences.get(&sentence) {
+                original.insert(old);
+                later.insert(index);
+            } else {
+                seen_sentences.insert(sentence, index);
             }
         }
         tokens.extend(words(line).into_iter().map(|w| (index, w)));
@@ -31,12 +41,14 @@ pub(super) fn repeat_locations(lines: &[String]) -> std::collections::BTreeSet<u
             .collect::<Vec<_>>()
             .join(" ");
         let range = span[0].0..=span[11].0;
-        if let Some(old) = seen_spans.insert(key, range.clone()) {
-            locations.extend(old);
-            locations.extend(range);
+        if let Some(old) = seen_spans.get(&key) {
+            original.extend(old.clone());
+            later.extend(range);
+        } else {
+            seen_spans.insert(key, range);
         }
     }
-    locations
+    (original, later)
 }
 // Short overlaps can be a legitimate reference to an earlier scene. Give
 // the editor the two paragraph positions, without deleting either one.
@@ -485,7 +497,7 @@ fn closest_passage<'a>(plan: &Value, index: usize, passages: &'a [Value]) -> Opt
         .max_by_key(|(hits, _)| *hits)
         .map(|(_, p)| p)
 }
-fn keywords(s: &str) -> HashSet<String> {
+pub(super) fn keywords(s: &str) -> HashSet<String> {
     words(s)
         .into_iter()
         .filter(|w| w.chars().count() >= 3)
@@ -837,13 +849,15 @@ mod tests {
     #[test]
     fn twelve_words_are_not_a_duplicate_of_their_own_sentence() {
         let line = "one two three four five six seven eight nine ten eleven twelve.";
-        assert!(repeat_locations(&[line.to_owned()]).is_empty());
+        assert!(repeat_groups(&[line.to_owned()]).1.is_empty());
         let lines = [
             line.to_owned(),
             "one two three four five six".into(),
             "seven eight nine ten eleven twelve.".into(),
         ];
-        assert_eq!(repeat_locations(&lines), [0, 1, 2].into_iter().collect());
+        let (earlier, later) = repeat_groups(&lines);
+        assert_eq!(earlier, [0].into_iter().collect());
+        assert_eq!(later, [1, 2].into_iter().collect());
     }
 
     #[test]

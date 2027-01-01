@@ -1966,22 +1966,76 @@ impl Story {
 mod session_tests;
 
 async fn preparation_stage(db: &SqlitePool, id: &str) -> sqlx::Result<String> {
-    let Some((phase,done,total))=sqlx::query_as::<_,(Option<String>,Option<i64>,Option<i64>)>(
-        "SELECT (SELECT code FROM events WHERE ref=jobs.id AND component IN ('writer','research') ORDER BY rowid DESC LIMIT 1),json_extract(plan,'$.partial.done'),json_array_length(plan,'$.partial.arc.movements') FROM jobs WHERE id=? AND status='writing'"
-    ).bind(id).fetch_optional(db).await? else{return Ok(String::new())};
-    Ok(match phase.as_deref() {
+    let Some(row) = sqlx::query(
+        "SELECT (SELECT code FROM events WHERE ref=jobs.id AND component IN ('writer','research')
+            ORDER BY rowid DESC LIMIT 1) AS phase,
+            json_extract(plan,'$.partial.done') AS done,
+            json_array_length(plan,'$.partial.arc.movements') AS total,
+            json_extract(plan,'$.partial.arc.sourcesUsed') AS consulted,
+            json_array_length(plan,'$.sources') AS sources,
+            json_extract(plan,'$.reviewed') AS reviewed, minutes
+         FROM jobs WHERE id=? AND status='writing'",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(String::new());
+    };
+    let phase: Option<&str> = row.try_get("phase")?;
+    let done: Option<i64> = row.try_get("done")?;
+    let total: Option<i64> = row.try_get("total")?;
+    let reviewed: Option<i64> = row.try_get("reviewed")?;
+    let minutes: i64 = row.try_get("minutes")?;
+    if done == Some(0)
+        && matches!(
+            phase,
+            Some("writing complete manuscript" | "repairing manuscript")
+        )
+        && let (Some(used), Some(count)) = (
+            row.try_get::<Option<i64>, _>("consulted")?,
+            row.try_get::<Option<i64>, _>("sources")?,
+        )
+        && used > 0
+        && used < count
+    {
+        return Ok(format!(
+            "Building the timeline · {used} of {count} sources checked"
+        ));
+    }
+    Ok(match phase {
+        Some("reviewing complete manuscript") if reviewed.is_some_and(|n| n > 0 && n < minutes) => {
+            format!(
+                "Checking sources · {} of {minutes} passages verified",
+                reviewed.unwrap()
+            )
+        }
         Some("reviewing complete manuscript") => {
             "Checking the full story for continuity and evidence…".into()
+        }
+        Some("restoring source details") => {
+            "Checking for missing events in the source text…".into()
         }
         Some("developing short manuscript") => {
             "Expanding the story to fit the requested duration…".into()
         }
-        Some("repairing manuscript") => "Revising the draft before narration…".into(),
-        Some("writing complete manuscript") => match (done, total) {
+        Some("writing complete manuscript" | "repairing manuscript") => match (done, total) {
             (Some(n), Some(t)) if t > 0 => format!("Writing the story · {n} of {t} scenes drafted"),
+            _ if phase == Some("repairing manuscript") => {
+                "Revising the draft before narration…".into()
+            }
             _ => "Writing the complete story…".into(),
         },
-        Some("checking story sources") => "Checking sources for the story…".into(),
+        Some("checking story sources" | "broad search" | "semantic search") => {
+            "Finding sources for the story…".into()
+        }
+        Some("open sources" | "follow links" | "seeking detailed account") => {
+            "Reading the sources…".into()
+        }
+        Some("resuming source review") => "Resuming checks on the saved sources…".into(),
+        Some("checking source coverage" | "pages ready for review") => {
+            "Checking the events and ending against the sources…".into()
+        }
         _ => String::new(),
     })
 }

@@ -67,21 +67,43 @@ pub async fn enqueue_with_text(
 }
 const COOLING: &str = "NVIDIA is rate-limiting narration. Progress saved. Retrying automatically.";
 
+const MORE_EVIDENCE: &str = "Looking for a fuller account of the requested episode.";
+const RECONNECTING: &str =
+    "Story preparation lost its connection. Retrying automatically from saved progress.";
+fn transient(reason: &str) -> bool {
+    matches!(
+        reason,
+        "NVIDIA timed out waiting for response"
+            | "NVIDIA timed out checking story sources"
+            | "NVIDIA connection failed"
+            | "NVIDIA stream timed out"
+            | "NVIDIA stream disconnected"
+            | "Incomplete NVIDIA response"
+            | "Web research timed out before sources were confirmed"
+    ) || reason.starts_with("Provider unavailable (5")
+}
+
 async fn defer_writer(db: &SqlitePool, id: &str, owner: &str, reason: &str) -> sqlx::Result<bool> {
-    if !reason.starts_with("Rate limit or quota (429)") {
+    let (delay, notice) = if reason.starts_with("Rate limit or quota (429)") {
+        let delay = match reason.split_once(" retry after ") {
+            None => 90,
+            Some((_, s)) => match s.trim_end_matches('s').parse::<i64>() {
+                Ok(n) if (0..=600).contains(&n) => n.max(90),
+                _ => return Ok(false),
+            },
+        };
+        (delay, COOLING)
+    } else if reason == MORE_EVIDENCE {
+        (0, MORE_EVIDENCE)
+    } else if transient(reason) {
+        (12, RECONNECTING)
+    } else {
         return Ok(false);
-    }
-    let delay = match reason.split_once(" retry after ") {
-        None => 90,
-        Some((_, s)) => match s.trim_end_matches('s').parse::<i64>() {
-            Ok(n) if (0..=600).contains(&n) => n.max(90),
-            _ => return Ok(false),
-        },
     };
-    // One extended cooldown per unpublished section. Only a successful
-    // commit or an explicit user retry resets the budget.
-    let changed=sqlx::query("UPDATE jobs SET status='queued',owner=NULL,lease=unixepoch()+?,error=? WHERE id=? AND owner=? AND status='writing' AND coalesce(error,'')!=?")
-        .bind(delay).bind(COOLING).bind(id).bind(owner).bind(COOLING).execute(db).await?;
+    // Allow one automatic cooldown until the next new scene or source
+    // check is saved. Alternating failures without progress still stop.
+    let changed=sqlx::query("UPDATE jobs SET status='queued',owner=NULL,lease=unixepoch()+?,error=? WHERE id=? AND owner=? AND status='writing' AND coalesce(error,'') NOT IN (?,?)")
+        .bind(delay).bind(notice).bind(id).bind(owner).bind(COOLING).bind(RECONNECTING).execute(db).await?;
     Ok(changed.rows_affected() == 1)
 }
 
@@ -143,7 +165,13 @@ pub async fn worker(a: App) {
             event(
                 &a.db,
                 "writer",
-                "waiting for rate limit",
+                if reason == MORE_EVIDENCE {
+                    "seeking detailed account"
+                } else if transient(reason) {
+                    "retrying connection"
+                } else {
+                    "waiting for rate limit"
+                },
                 r.get("writer"),
                 id,
             )
@@ -644,6 +672,40 @@ fn scene_repair_retains_original_citations() {
     assert_eq!(p["sources"].as_array().unwrap().len(), 2);
     assert!(!add_scene_sources(&mut p, json!([next])));
 }
+// Keep adjacent source sentences together. Bibliographic headings and
+// short fragments must not become isolated answers. Text remains an exact
+// whitespace-normalized substring of its source for workflow::citations.
+pub(crate) fn story_passages(sources: &Value) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for (i, source) in sources.as_array().into_iter().flatten().enumerate() {
+        let Some(body) = source["evidence"].as_str() else {
+            continue;
+        };
+        let mut block = Vec::new();
+        let mut push = |block: &mut Vec<&str>| {
+            if !block.is_empty() {
+                rows.push(json!({"id":rows.len()+1,"sourceIndex":i,"text":block.join(" ")}));
+                block.clear();
+            }
+        };
+        for line in body.lines() {
+            for word in line.split_whitespace() {
+                block.push(word);
+                if block.len() >= 96
+                    || (block.len() >= 48 && word.ends_with(['।', '॥', '.', '!', '?']))
+                {
+                    push(&mut block);
+                }
+            }
+            if block.len() >= 36 {
+                push(&mut block);
+            }
+        }
+        push(&mut block);
+    }
+    rows
+}
+
 pub(crate) fn source_passages(sources: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     for (i, row) in sources.as_array().into_iter().flatten().enumerate() {
@@ -1036,13 +1098,16 @@ fn confirmed_overlap(previous: &str, decision: &Value) -> bool {
 fn optional_review(result: Result<Value, String>) -> anyhow::Result<Option<Value>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(e) if e == "Writer returned invalid structure" => Ok(None),
+        // A truncated suggestion is unusable even after the provider's
+        // compact retry. Do not apply a partial edit or take it as approval.
+        Err(e) if e == "Writer returned invalid structure" || e == TRUNCATED => Ok(None),
         Err(e) => Err(anyhow::Error::msg(e)),
     }
 }
 
 #[test]
 fn review_preserves_provider_failure() {
+    assert!(optional_review(Err(TRUNCATED.into())).unwrap().is_none());
     let limit = "Rate limit or quota (429)";
     assert_eq!(
         optional_review(Err(limit.into())).unwrap_err().to_string(),

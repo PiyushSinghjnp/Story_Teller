@@ -121,7 +121,8 @@ pub(super) fn pause_request(text: &str) -> bool {
         .trim_start_matches("please ")
         .trim_start_matches("ज़रा ")
         .trim_start_matches("थोड़ा ")
-        .trim_end_matches(" please");
+        .trim_end_matches(" please")
+        .trim_end_matches(" now");
     matches!(
         phrase,
         "pause"

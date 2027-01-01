@@ -39,6 +39,7 @@ export class Call {
   private preparingJob = "";
   private pausedStory = false;
   generating = false;
+  private emptyReplyGeneration?: number;
   preparing = false;
   renderingStory = false;
   first = true;
@@ -190,7 +191,12 @@ export class Call {
               }
               this.save();
               this.renderingStory = false;
-              if (this.generating) this.send({ event: "underrun" });
+              // A spoken reply can finish before Gemini sends turnEnd.
+              // Only more PCM from that same reply proves there was a gap.
+              if (this.generating) {
+                if (d.job) this.send({ event: "underrun" });
+                else this.emptyReplyGeneration = d.gen;
+              }
               this.update({
                 state: this.pausedStory
                   ? "Paused"
@@ -445,6 +451,13 @@ export class Call {
         }
         if (!raw.length || raw.length % 2) return;
         clearTimeout(this.drainTimer);
+        if (
+          !d.job &&
+          this.emptyReplyGeneration !== undefined &&
+          this.emptyReplyGeneration === d.gen
+        )
+          this.send({ event: "underrun" });
+        this.emptyReplyGeneration = undefined;
         this.seq = d.seq;
         this.generating = true;
         if (d.job && this.preparing) {
@@ -482,6 +495,7 @@ export class Call {
         return;
       }
       if (d.turnEnd) {
+        this.emptyReplyGeneration = undefined;
         this.generating = false;
         this.node?.port.postMessage({ turnEnd: true, seq: this.seq });
       }
@@ -561,6 +575,7 @@ export class Call {
     this.recording = this.buffered = undefined;
     this.queued = 0;
     this.preparingJob = "";
+    this.emptyReplyGeneration = undefined;
     this.endSeq = this.drainedSeq = undefined;
     this.generating = false;
     this.preparing = false;

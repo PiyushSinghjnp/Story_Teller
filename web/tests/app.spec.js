@@ -201,6 +201,58 @@ test("fixture duplex call, mute and hang up", async ({ page }) => {
   await page.getByLabel("End call").click();
   await expect(page.getByText("Start Live Voice Call")).toBeVisible();
 });
+test("late reply completion and a real gap produce different audio reports", async ({
+  page,
+}) => {
+  await boot();
+  await page.route("**/api", (route) =>
+    route.fulfill({
+      json:
+        route.request().postDataJSON().op === "state"
+          ? { device: "test", voice: "gemini-live-1", google: true }
+          : [],
+    }),
+  );
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () =>
+      new AudioContext().createMediaStreamDestination().stream;
+  });
+  let live;
+  const events = [];
+  await page.routeWebSocket("**/live", (ws) => {
+    live = ws;
+    ws.onMessage((m) => {
+      if (typeof m === "string" && JSON.parse(m).event)
+        events.push(JSON.parse(m).event);
+    });
+    ws.send(JSON.stringify({ ready: true }));
+  });
+  await page.goto(url);
+  await page.getByText("Start Live Voice Call").click();
+  await expect.poll(() => !!live).toBeTruthy();
+  const reply = (gen, seq) =>
+    live.send(
+      JSON.stringify({
+        seq,
+        gen,
+        job: "",
+        pcm: Buffer.alloc(14400, 1).toString("base64"),
+      }),
+    );
+  reply(1, 1);
+  await expect.poll(() => events.includes("first played")).toBeTruthy();
+  await page.waitForTimeout(700);
+  live.send(JSON.stringify({ turnEnd: true }));
+  reply(2, 2);
+  await page.waitForTimeout(850);
+  expect(events).not.toContain("underrun");
+  reply(2, 3);
+  live.send(JSON.stringify({ turnEnd: true }));
+  await expect
+    .poll(() => events.filter((e) => e === "underrun").length)
+    .toBe(1);
+  await page.getByRole("button", { name: "End call" }).click();
+});
 test("local access survives refresh, forwarded requests cannot auto-pair", async ({
   page,
   request,

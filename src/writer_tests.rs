@@ -412,6 +412,13 @@ async fn rate_limited_writer_waits_without_blocking_or_resetting_progress() {
         (16, 440)
     );
     assert!(!defer_writer(&db, "a", "next", limit).await.unwrap());
+    let timeout = "NVIDIA timed out waiting for response";
+    assert!(!defer_writer(&db, "a", "next", timeout).await.unwrap());
+    assert!(defer_writer(&db, "b", "other", timeout).await.unwrap());
+    assert!(!transient("Invalid credential (401)"));
+    assert!(!transient("NVIDIA filtered the response"));
+    assert!(!transient("Manuscript failed review."));
+    assert!(transient("Provider unavailable (503)"));
 }
 
 #[test]

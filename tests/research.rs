@@ -55,6 +55,33 @@ async fn pdf_worker_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore = "public network, checks the two missing chapter transitions on a real publisher"]
+async fn public_web_chapter() {
+    let page = json!({"url":"https://www.bhairavaaradhyaa.com/shiv/shiva-purana/vidyeshvara/07-the-column-of-fire"});
+    let pages = research::open_pages(
+        vec![(
+            1,
+            page,
+            "Shiva Purana Brahma Vishnu column of fire".to_owned(),
+        )],
+        research::PageUse::Story { minimum_words: 0 },
+        std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+    )
+    .await;
+    let body = pages[0].1.as_ref().unwrap().0["evidence"].as_str().unwrap();
+    let text = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start = text.find("Amba's husband").unwrap();
+    let return_scene = text.find("When they arrived").unwrap();
+    assert!(start < return_scene && text.split_whitespace().count() >= 800);
+    assert!(!text.contains("Questions people ask"));
+    assert!(!text.contains("Shiva travels to the battlefield"));
+    println!(
+        "{} words, both transitions present",
+        text.split_whitespace().count()
+    );
+}
+
+#[tokio::test]
 #[ignore = "public network"]
 async fn public_web() {
     for q in [
@@ -76,8 +103,12 @@ async fn public_web() {
             .enumerate()
             .map(|(id, r)| (id, r, q.to_owned()))
             .collect();
-        let pages =
-            research::open_pages(batch, std::sync::Arc::new(tokio::sync::Semaphore::new(1))).await;
+        let pages = research::open_pages(
+            batch,
+            research::PageUse::Lookup,
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        )
+        .await;
         let rows = Value::Array(
             pages
                 .into_iter()

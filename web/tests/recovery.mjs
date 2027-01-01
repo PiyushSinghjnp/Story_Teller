@@ -27,7 +27,7 @@ try {
       opens++;
       ws.send(JSON.stringify({ ready: true, state: "Listening" }));
     });
-    await page.goto("http://localhost:9147");
+    await page.goto(`http://localhost:${process.env.KATHA_PORT || 9147}`);
     await page.getByText("Voice & privacy").waitFor();
     await page.getByText("Start Live Voice Call").click();
     await page.getByText("Listening").waitFor();

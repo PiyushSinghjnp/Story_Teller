@@ -1,5 +1,6 @@
 mod agent;
 mod delegate;
+mod hindi;
 mod jobs;
 mod live;
 mod protocol;

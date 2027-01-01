@@ -1,14 +1,110 @@
-pub fn matches(script: &str, spoken: &str) -> bool {
-    fn words(s: &str) -> Vec<String> {
-        s.split(|c: char| {
-            c.is_whitespace() || matches!(c, '।' | '॥' | ',' | '!' | '?' | '—' | '–' | '…')
-        })
-        .map(token)
-        .filter(|x| !x.is_empty())
-        .collect()
+// Token positions point just past the original whitespace-delimited
+// word, even when the transcript spells out a date in several words.
+struct Transcript {
+    words: Vec<String>,
+    ends: Vec<usize>,
+}
+
+fn decimal(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(|c| c.is_ascii_digit())
+}
+
+impl Transcript {
+    fn read(s: &str) -> Self {
+        let mut words = Vec::new();
+        let mut ends = Vec::new();
+        for (i, raw) in s.split_whitespace().enumerate() {
+            let mut push = |word: String| {
+                if !word.is_empty() {
+                    words.push(word);
+                    ends.push(i + 1);
+                }
+            };
+            // A comma inside a grouped quantity is different from a
+            // pause between words. Never discard decimal points.
+            if raw.contains(',') {
+                let clean = token(raw);
+                let groups = clean.split(',').collect::<Vec<_>>();
+                if groups.len() > 1
+                    && groups[0].len() <= 3
+                    && groups.last().is_some_and(|g| g.len() == 3)
+                    && groups.iter().all(|g| decimal(g))
+                    && groups[1..groups.len() - 1]
+                        .iter()
+                        .all(|g| matches!(g.len(), 2 | 3))
+                {
+                    push(groups.concat());
+                    continue;
+                }
+            }
+            for part in raw.split(['।', '॥', ',', '!', '?', '—', '–', '…']) {
+                push(token(part));
+            }
+        }
+        Self { words, ends }
     }
-    let a = words(script);
-    let b = words(spoken);
+
+    fn fold_numbers(&mut self, digits: &std::collections::HashSet<String>) {
+        let mut i = 0;
+        let mut written = 0;
+        while i < self.words.len() {
+            let n = if let Some((value, n)) = crate::hindi::quantity(&self.words[i..])
+                && digits.contains(&value.to_string())
+            {
+                self.words[i] = value.to_string();
+                n
+            } else {
+                1
+            };
+            self.words.swap(i, written);
+            i += n;
+            self.ends[written] = self.ends[i - 1];
+            written += 1;
+        }
+        self.words.truncate(written);
+        self.ends.truncate(written);
+    }
+}
+
+fn comparison(script: &str, spoken: &str) -> (Transcript, Transcript, bool) {
+    let mut a = Transcript::read(script);
+    let mut b = Transcript::read(spoken);
+    let hindi = script
+        .chars()
+        .chain(spoken.chars())
+        .any(|c| ('\u{0900}'..='\u{096f}').contains(&c));
+    let mut numeric = false;
+    if hindi {
+        let digits = a
+            .words
+            .iter()
+            .chain(&b.words)
+            .filter(|s| decimal(s))
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        if !digits.is_empty() {
+            a.fold_numbers(&digits);
+            b.fold_numbers(&digits);
+            numeric = true;
+        }
+    }
+    (a, b, numeric)
+}
+
+pub fn matches(script: &str, spoken: &str) -> bool {
+    let (a, b, numeric) = comparison(script, spoken);
+    match_words(&a.words, &b.words, numeric)
+}
+
+fn match_words(a: &[String], b: &[String], numeric: bool) -> bool {
+    // The spelling allowance must never turn one year or count into another.
+    if numeric
+        && a.iter()
+            .filter(|w| decimal(w))
+            .ne(b.iter().filter(|w| decimal(w)))
+    {
+        return false;
+    }
     // Streaming transcripts occasionally join adjacent words or split compounds.
     // Require the entire normalized character stream, including its ending.
     if !a.is_empty() && a.concat() == b.concat() {
@@ -20,7 +116,7 @@ pub fn matches(script: &str, spoken: &str) -> bool {
 
     if a.len() <= 12 {
         // A single spelling variation, never a missing word or a tiny prefix.
-        let mut diff = a.iter().zip(&b).filter(|(x, y)| x != y);
+        let mut diff = a.iter().zip(b).filter(|(x, y)| x != y);
         if a.len() != b.len() {
             return false;
         }
@@ -174,14 +270,18 @@ fn pacing_accounts_for_unrendered_sections() {
     assert!(initial("Hindi", "Bedtime", "slow", 40) < initial("Hindi", "Audiobook", "natural", 2));
 }
 
-// Limit rate adjustment to preserve phrasing and pitch. Farther outside
-// the target, let the recording finish naturally and report the actual time.
+// This is a duration multiplier, not a playback speed. Live can read
+// considerably faster than the requested pace. Allow a measured recording
+// to play at up to 1/6 below its original speed without adding silence.
+const MIN_DURATION_RATIO: f64 = 0.90;
+const MAX_DURATION_RATIO: f64 = 1.20;
+
 pub fn continuous_ratio(requested: f64) -> f64 {
-    requested.clamp(0.90, 1.10)
+    requested.clamp(MIN_DURATION_RATIO, MAX_DURATION_RATIO)
 }
 
 pub fn fitted_samples(samples: usize, ratio: f64) -> usize {
-    if samples < 2880 || !(0.90..=1.10).contains(&ratio) {
+    if samples < 2880 || !(MIN_DURATION_RATIO..=MAX_DURATION_RATIO).contains(&ratio) {
         samples
     } else {
         (samples as f64 * ratio).round() as usize
@@ -251,6 +351,12 @@ fn token(word: &str) -> String {
         !c.is_alphanumeric() && !('\u{0900}'..='\u{097f}').contains(&c) || matches!(c, '।' | '॥')
     })
     .to_lowercase()
+    .chars()
+    .map(|c| match c {
+        '०'..='९' => char::from(b'0' + (c as u32 - '०' as u32) as u8),
+        _ => c,
+    })
+    .collect::<String>()
     .replace(['\u{200c}', '\u{200d}'], "")
     .replace('’', "'")
     .replace('ड़', "ड़")
@@ -258,6 +364,47 @@ fn token(word: &str) -> String {
     .replace('ज़', "ज़")
     .replace('फ़', "फ़")
 }
+#[test]
+fn spoken_hindi_dates_keep_their_value_and_the_original_suffix() {
+    let script = "उन्होंने प्रयास जारी रखा। उन्होंने राजनीतिक क्षेत्र में काम जारी रखा। सन् 1834 में लिंकन इलिनोइस राज्य विधानसभा के लिए चुने गए। उन्होंने चुनाव जीता और सदस्य बने।";
+    let speech = script.replace("1834", "अठारह सौ चौंतीस");
+    assert!(matches("वर्ष 1865 में", "वर्ष अट्ठारह सौ पैंसठ में"));
+    assert!(matches("वर्ष 1863 में", "वर्ष अट्ठारह सौ तिरेसठ में"));
+    assert!(matches("वर्ष 1865 में", "वर्ष 18 सौ 65 में"));
+    assert!(matches(
+        "उन्होंने 75,000 सैनिक बुलाए।",
+        "उन्होंने 75 हज़ार सैनिक बुलाए।"
+    ));
+    assert!(!matches("वर्ष 1865 में", "वर्ष अट्ठारह सौ छियासठ में"));
+    assert!(matches(script, &speech));
+    assert!(matches(&speech, script));
+    assert!(!matches(script, &speech.replace("चौंतीस", "पैंतीस")));
+    assert!(!matches(script, &script.replace("1834", "1835")));
+    assert!(matches("वर्ष १८३४ था।", "वर्ष एक हज़ार आठ सौ चौंतीस था।"));
+    assert!(matches(
+        "उन्होंने 75,000 सैनिक बुलाए।",
+        "उन्होंने पचहत्तर हज़ार सैनिक बुलाए।"
+    ));
+    assert!(matches("कुल 160 एकड़ जमीन", "कुल एक सौ साठ एकड़ जमीन"));
+    assert!(!matches("कुल 160 एकड़ जमीन", "कुल एक सौ दस एकड़ जमीन"));
+    let whole = format!("{script} {script} {script} फिर 1842 में उनकी शादी हुई।");
+    let prefix = format!("{speech} {speech} {speech}");
+    assert_eq!(
+        remaining(&whole, &prefix).as_deref(),
+        Some("फिर 1842 में उनकी शादी हुई।")
+    );
+    assert_eq!(
+        remaining("सन् 1834 में वे वहाँ गए।", "सन् अठारह सौ चौंतीस").as_deref(),
+        Some("में वे वहाँ गए।")
+    );
+    assert_eq!(
+        remaining("सन् अठारह सौ चौंतीस में वे वहाँ गए।", "सन् 1834").as_deref(),
+        Some("में वे वहाँ गए।")
+    );
+    assert!(!matches(&whole, &prefix));
+    assert!(!matches("वह 1834 में लौटे।", "वह 1834 में"));
+}
+
 #[test]
 fn transcription_alignment() {
     assert!(matches("मीरा गई।फिर लौटी।", "मीरा गई फिर लौटी"));
@@ -314,20 +461,27 @@ pub fn continuation(script: &str, spoken: &str) -> Option<String> {
     None
 }
 pub fn remaining(script: &str, spoken: &str) -> Option<String> {
-    let a: Vec<_> = script.split_whitespace().collect();
-    let b: Vec<_> = spoken
-        .split_whitespace()
-        .filter(|w| !token(w).is_empty())
-        .collect();
-    if b.is_empty() || b.len() > a.len() + 4 {
+    let (a, b, numeric) = comparison(script, spoken);
+    let spoken = &b.words;
+    if spoken.is_empty() || spoken.len() > a.words.len() + 4 {
         return None;
     }
-    let start = b.len().saturating_sub(4).max(1);
-    let end = (b.len() + 4).min(a.len().saturating_sub(1));
+    let start = spoken.len().saturating_sub(4).max(1);
+    let end = (spoken.len() + 4).min(a.words.len().saturating_sub(1));
     let n = (start..=end)
-        .filter(|&n| token(a[n - 1]) == token(b[b.len() - 1]) && matches(&a[..n].join(" "), spoken))
-        .min_by_key(|n| n.abs_diff(b.len()))?;
-    Some(a[n..].join(" "))
+        .filter(|&n| {
+            a.ends[n - 1] != a.ends[n]
+                && a.words[n - 1] == spoken[spoken.len() - 1]
+                && match_words(&a.words[..n], spoken, numeric)
+        })
+        .min_by_key(|n| n.abs_diff(spoken.len()))?;
+    Some(
+        script
+            .split_whitespace()
+            .skip(a.ends[n - 1])
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 #[test]
 fn hindi_progress() {
@@ -405,4 +559,9 @@ fn bounded_duration_fit_keeps_pitch_and_final_sample() {
         );
     }
     assert_eq!(fitted_samples(2800, 1.1), 2800);
+    assert_eq!(fitted_samples(48000, 1.1), 52800);
+    assert_eq!(fitted_samples(48000, 1.21), 48000);
+    assert_eq!(fitted_samples(48000, f64::NAN), 48000);
+    assert_eq!(continuous_ratio(1.4), 1.2);
+    assert_eq!(continuous_ratio(0.6), 0.9);
 }

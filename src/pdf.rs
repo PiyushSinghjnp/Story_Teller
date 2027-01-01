@@ -55,7 +55,7 @@ pub fn worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) async fn read(bytes: Vec<u8>, keys: &[String]) -> Option<String> {
+pub(super) async fn read(bytes: Vec<u8>, keys: &[String], budget: usize) -> Option<String> {
     let _slot = SLOT.acquire().await.ok()?;
     let exe = option_env!("CARGO_BIN_EXE_katha")
         .map(std::path::PathBuf::from)
@@ -95,7 +95,7 @@ pub(super) async fn read(bytes: Vec<u8>, keys: &[String]) -> Option<String> {
                 lines.push(format!("[PDF p. {n}] {}", chunk.join(" ")));
             }
         }
-        let selected = rank_lines(lines, &keys);
+        let selected = rank_lines(lines, &keys, budget);
         (selected.chars().count() >= 120).then_some(selected)
     })
     .await

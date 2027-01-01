@@ -212,6 +212,12 @@ fn terms(text: &str) -> Vec<String> {
                         | "hindi"
                         | "story"
                         | "stories"
+                        | "कहानी"
+                        | "कथा"
+                        | "अनुसार"
+                        | "हिंदी"
+                        | "हिन्दी"
+                        | "सुनाओ"
                         | "list"
                         | "text"
                         | "full"
@@ -239,34 +245,151 @@ fn score(text: &str, keys: &[String]) -> usize {
 }
 
 fn visible(el: &scraper::ElementRef<'_>) -> bool {
-    !el.ancestors()
-        .filter_map(scraper::ElementRef::wrap)
+    !std::iter::once(*el)
+        .chain(el.ancestors().filter_map(scraper::ElementRef::wrap))
         .any(|x| {
             matches!(
                 x.value().name(),
                 "nav" | "header" | "footer" | "aside" | "form" | "script" | "style" | "noscript"
+            ) || matches!(
+                x.attr("role"),
+                Some("navigation" | "menu" | "menubar" | "complementary" | "contentinfo")
             ) || x.attr("hidden").is_some()
                 || x.attr("aria-hidden") == Some("true")
         })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PageUse {
+    Lookup,
+    Story { minimum_words: usize },
+}
+impl PageUse {
+    fn budget(self) -> usize {
+        match self {
+            Self::Lookup => 3100,
+            Self::Story { minimum_words } => minimum_words.saturating_mul(9).clamp(10800, 16000),
+        }
+    }
+}
+
+// A chapter often has an introductory synopsis and a question section
+// that retells early events at the end. Remove those before scoring so
+// repeated names there cannot displace the middle of the chapter.
+#[derive(Default)]
+struct Article {
+    after_summary: bool,
+    start: usize,
+    appendix: Option<usize>,
+}
+impl Article {
+    fn appendix_label(text: &str) -> bool {
+        // Publisher boilerplate can use a paragraph with CSS styling
+        // instead of a semantic heading. Match only a standalone label.
+        text.len() < 90
+            && matches!(
+                text.trim_end_matches([':', '?', '।'])
+                    .trim()
+                    .to_lowercase()
+                    .as_str(),
+                "also on this day in history"
+                    | "up and coming events"
+                    | "upcoming events"
+                    | "related articles"
+                    | "about the author"
+            )
+    }
+    fn heading(&mut self, text: &str, index: usize) {
+        if self.after_summary {
+            self.start = index;
+            self.after_summary = false;
+        }
+        match text
+            .trim_end_matches([':', '?', '।'])
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "in short"
+            | "short summary"
+            | "summary"
+            | "synopsis"
+            | "story summary"
+            | "संक्षेप में"
+            | "सारांश"
+                if index <= 4 =>
+            {
+                self.after_summary = true
+            }
+            "faq"
+            | "faqs"
+            | "frequently asked questions"
+            | "questions people ask"
+            | "common questions"
+            | "अक्सर पूछे जाने वाले प्रश्न"
+            | "अक्सर पूछे जाने वाले सवाल" => {
+                self.appendix.get_or_insert(index);
+            }
+            _ => {}
+        }
+    }
+    fn body(self, lines: &mut Vec<String>) {
+        let end = self.appendix.unwrap_or(lines.len());
+        if self.start < end
+            && lines[self.start..end]
+                .iter()
+                .flat_map(|s| s.split_whitespace())
+                .nth(179)
+                .is_some()
+        {
+            lines.truncate(end);
+            lines.drain(..self.start);
+        }
+    }
+}
+
 // Keep relevant paragraphs with context, in reading order. A long contents
 // page or preface should not crowd out the actual passage or its resolution.
-fn passages(doc: &Html, keys: &[String]) -> String {
-    let sel = Selector::parse(
-        "p,blockquote,main li,article li,h1,h2,h3,h4,td,pre,div.verse,div.translation",
-    )
-    .unwrap();
+fn passages(doc: &Html, keys: &[String], purpose: PageUse) -> String {
+    // Some publishers use a plain div for the article and put each
+    // action in a list. Keep those in document order, without menus and
+    // link-only entries from the surrounding table of contents.
+    let sel =
+        Selector::parse("p,blockquote,li,h1,h2,h3,h4,td,pre,div.verse,div.translation").unwrap();
+    let link = Selector::parse("a[href]").unwrap();
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
+    let mut article = Article::default();
     for element in doc.select(&sel).filter(visible).take(2500) {
         if element.select(&sel).next().is_some() {
             continue;
         }
         let text = clean(element);
-        if text.len() < 14 || !seen.insert(text.clone()) {
+        if matches!(purpose, PageUse::Story { .. })
+            && matches!(element.value().name(), "h1" | "h2" | "h3" | "h4")
+        {
+            article.heading(&text, lines.len());
+        }
+        if matches!(purpose, PageUse::Story { .. }) && Article::appendix_label(&text) {
+            article.appendix.get_or_insert(lines.len());
+        }
+        if text.len() < 14
+            || (element.value().name() == "li" && element.select(&link).any(|a| clean(a) == text))
+            || !seen.insert(text.clone())
+        {
             continue;
         }
+        let lead = matches!(purpose, PageUse::Story { .. })
+            && lines.len() <= 4
+            && element.value().name() == "p"
+            && (matches!(element.attr("itemprop"), Some("abstract" | "description"))
+                || element.attr("data-speakable") == Some("summary")
+                || element.value().classes().any(|c| {
+                    matches!(
+                        c.rsplit(['-', '_']).next(),
+                        Some("summary" | "synopsis" | "abstract")
+                    )
+                }));
         let mut buf = String::new();
         for word in text.split_whitespace().filter(|w| w.len() < 500) {
             if !buf.is_empty() {
@@ -280,10 +403,22 @@ fn passages(doc: &Html, keys: &[String]) -> String {
         if !buf.is_empty() {
             lines.push(buf);
         }
+        if lead {
+            article.start = lines.len();
+        }
     }
-    rank_lines(lines, keys)
+    if matches!(purpose, PageUse::Story { .. }) {
+        article.body(&mut lines);
+    }
+    rank_lines(lines, keys, purpose.budget())
 }
-fn rank_lines(lines: Vec<String>, keys: &[String]) -> String {
+fn rank_lines(lines: Vec<String>, keys: &[String], mut budget: usize) -> String {
+    if lines.iter().map(|s| s.chars().count() + 1).sum::<usize>() <= budget.saturating_add(1) {
+        return lines.join(
+            "
+",
+        );
+    }
     let scores: Vec<_> = lines.iter().map(|s| score(s, keys)).collect();
     let mut order: Vec<_> = (0..lines.len()).collect();
     order.sort_by_key(|&i| {
@@ -295,7 +430,6 @@ fn rank_lines(lines: Vec<String>, keys: &[String]) -> String {
         )
     });
     let mut selected = vec![];
-    let mut budget = 3100;
     for i in order {
         let n = lines[i].chars().count() + 1;
         if n <= budget {
@@ -379,20 +513,16 @@ fn extract(
     html: &str,
     keys: &[String],
     url: &Url,
-    follow: bool,
+    purpose: PageUse,
 ) -> (String, Vec<Link>, Option<String>) {
     let doc = Html::parse_document(html);
-    let links = if follow {
-        chapters(&doc, url, keys)
-    } else {
-        vec![]
-    };
+    let links = chapters(&doc, url, keys);
     let title = doc
         .select(&Selector::parse("title").unwrap())
         .next()
         .map(clean)
         .filter(|t| !t.is_empty() && t.len() < 600);
-    (passages(&doc, keys), links, title)
+    (passages(&doc, keys, purpose), links, title)
 }
 fn needs_render(html: &str, body: &str) -> bool {
     if body.chars().count() >= 240 {
@@ -414,7 +544,7 @@ fn needs_render(html: &str, body: &str) -> bool {
 async fn read_page(
     mut row: Value,
     keys: Vec<String>,
-    follow: bool,
+    purpose: PageUse,
     slots: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Option<(Value, Vec<Link>)> {
     let mut url = Url::parse(row["url"].as_str()?).ok()?;
@@ -425,7 +555,7 @@ async fn read_page(
         .ok()??;
     row["url"] = json!(url.as_str());
     if mime == "application/pdf" {
-        row["evidence"] = json!(pdf::read(bytes, &keys).await?);
+        row["evidence"] = json!(pdf::read(bytes, &keys, purpose.budget()).await?);
         row["edition"] = json!("PDF · page numbers in excerpts");
         return Some((row, vec![]));
     }
@@ -446,7 +576,7 @@ async fn read_page(
     let base = url.clone();
     let k = keys.clone();
     let ((mut body, mut links, title), dynamic) = tokio::task::spawn_blocking(move || {
-        let data = extract(&html, &k, &base, follow);
+        let data = extract(&html, &k, &base, purpose);
         let dynamic = (mime == "text/html" && needs_render(&html, &data.0)).then_some(html);
         (data, dynamic)
     })
@@ -458,7 +588,7 @@ async fn read_page(
         permit.forget();
         if let Some(rendered) = reader::render(&url, html).await {
             let (text, more, _) =
-                tokio::task::spawn_blocking(move || extract(&rendered, &keys, &url, follow))
+                tokio::task::spawn_blocking(move || extract(&rendered, &keys, &url, purpose))
                     .await
                     .ok()?;
             links.extend(more);
@@ -585,6 +715,7 @@ pub(crate) fn limit(name: &str, default: usize, min: usize, max: usize) -> usize
 }
 pub(crate) async fn open_pages(
     batch: Vec<(usize, Value, String)>,
+    purpose: PageUse,
     slots: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Vec<(usize, Option<(Value, Vec<Link>)>)> {
     futures_util::stream::iter(batch.into_iter().map(|(id, mut row, focus)| {
@@ -594,7 +725,7 @@ pub(crate) async fn open_pages(
             row["evidence"] = Value::Null;
             let result = tokio::time::timeout(
                 Duration::from_secs(limit("KATHA_FETCH_SECONDS", 14, 2, 20) as u64),
-                read_page(row, terms(&focus), true, slots),
+                read_page(row, terms(&focus), purpose, slots),
             )
             .await
             .ok()
@@ -626,6 +757,76 @@ fn diverse_sources() {
     assert_eq!(rows[1]["url"], "https://test.org/c");
 }
 #[test]
+fn plain_article_lists_preserve_actions_and_exclude_navigation() {
+    let doc = Html::parse_document(
+        r#"
+        <div role="navigation"><ul><li>Open another biography here.</li></ul></div>
+        <div><p>The travellers reached a fork.</p><ul>
+            <li>The first took the <strong>upper</strong> road.</li>
+            <li>The second crossed <a href="/river">the river</a> on foot.</li>
+            <li hidden>An unpublished description.</li>
+            <li><a href="/index">View all the other stories.</a></li>
+            <li><p>They met again at dawn.</p></li>
+        </ul><p>They returned together.</p></div>"#,
+    );
+    assert_eq!(
+        passages(&doc, &[], PageUse::Lookup),
+        "The travellers reached a fork.
+The first took the upper road.
+The second crossed the river on foot.
+They met again at dawn.
+They returned together."
+    );
+}
+
+#[test]
+fn story_extraction_keeps_the_complete_chapter_instead_of_a_synopsis_and_late_recaps() {
+    let middle = (1..=1180)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let html = format!(
+        "<h1>The voyage of the explorers</h1><p>The voyagers returned safely to the harbour.</p>
+         <h2>In short</h2><p>Here the whole ending is revealed.</p>
+         <h2>Departure</h2><p>They boarded in the morning.</p><p>{middle}</p>
+         <p>At last the lighthouse came into sight.</p>
+         <h2>Questions people ask</h2><p>What time did the voyagers board?</p>"
+    );
+    let keys = terms("voyagers departure");
+    let doc = Html::parse_document(&html);
+    let story = passages(&doc, &keys, PageUse::Story { minimum_words: 0 });
+    assert_eq!(
+        story.split_whitespace().collect::<Vec<_>>().join(" "),
+        format!("They boarded in the morning. {middle} At last the lighthouse came into sight.")
+    );
+    let tagged=Html::parse_document(&format!(
+        "<h1>The voyage of the explorers</h1><p class='story-summary'>This is a preview of the ending.</p>
+         <aside><h2>In short</h2></aside><p>They set sail from the harbour.</p><p>{middle}</p>"
+    ));
+    assert!(
+        passages(&tagged, &keys, PageUse::Story { minimum_words: 0 }).starts_with("They set sail")
+    );
+    let lookup = passages(&doc, &keys, PageUse::Lookup);
+    assert!(lookup.contains("What time did the voyagers board?"));
+    for label in [
+        "<h2>Up and Coming Events</h2>",
+        "<p>Also on This Day in History</p>",
+    ] {
+        let page = Html::parse_document(&format!(
+            "<main><p>{middle}</p><p>The ship finally entered the harbour.</p>{label}<p>A summer festival starts next week.</p></main>"
+        ));
+        let story = passages(&page, &keys, PageUse::Story { minimum_words: 0 });
+        assert!(story.ends_with("entered the harbour."));
+        assert!(!story.contains("festival"));
+        assert!(passages(&page, &keys, PageUse::Lookup).contains("festival"));
+    }
+    let short = Html::parse_document(
+        "<p>Read about the voyage.</p><h2>FAQ</h2><p>The ship returned to port at dawn.</p>",
+    );
+    assert!(passages(&short, &keys, PageUse::Story { minimum_words: 0 }).contains("at dawn"));
+}
+
+#[test]
 fn crawler_guards_and_deep_passages() {
     let base = Url::parse("https://example.org/index").unwrap();
     let html = format!(
@@ -640,7 +841,11 @@ fn crawler_guards_and_deep_passages() {
     );
     let doc = Html::parse_document(&html);
     let k = terms("Brahma Vishnu pillar");
-    let text = passages(&doc, &k);
+    let text = passages(&doc, &k, PageUse::Lookup);
+    let longer = passages(&doc, &k, PageUse::Story { minimum_words: 0 });
+    assert!(text.chars().count() <= 3100);
+    assert!((9000..=10800).contains(&longer.chars().count()));
+    assert!(longer.contains("pillar of fire") && !longer.contains("tracking footer"));
     assert!(text.contains("pillar of fire") && !text.contains("tracking footer"));
     let links = chapters(&doc, &base, &k);
     assert_eq!(links.len(), 1);

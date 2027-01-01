@@ -21,6 +21,49 @@ async fn delivery_db() -> SqlitePool {
     db
 }
 #[tokio::test]
+async fn preparation_distinguishes_source_checks_from_completed_scenes() {
+    let db = delivery_db().await;
+    let mut p = json!({"sources":[{},{}],"partial":{"done":0,"arc":{"sourcesUsed":1,"movements":["early","late"]}}});
+    event(
+        &db,
+        "writer",
+        "writing complete manuscript",
+        "test",
+        "probe",
+    )
+    .await;
+    for expected in [
+        "Building the timeline · 1 of 2 sources checked",
+        "Writing the story · 1 of 2 scenes drafted",
+    ] {
+        sqlx::query("UPDATE jobs SET status='writing',plan=? WHERE id='probe'")
+            .bind(p.to_string())
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(preparation_stage(&db, "probe").await.unwrap(), expected);
+        p["partial"]["done"] = json!(1);
+    }
+    sqlx::query("UPDATE jobs SET plan=? WHERE id='probe'")
+        .bind(json!({"reviewed":4}).to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    event(
+        &db,
+        "writer",
+        "reviewing complete manuscript",
+        "test",
+        "probe",
+    )
+    .await;
+    assert_eq!(
+        preparation_stage(&db, "probe").await.unwrap(),
+        "Checking sources · 4 of 10 passages verified"
+    );
+}
+
+#[tokio::test]
 async fn cursor_regression_requires_explicit_seek() {
     let db = delivery_db().await;
     let mut s = Story {
@@ -256,6 +299,48 @@ async fn continuous_retry_waits_for_the_turn_and_rejects_a_false_tail_anchor() {
         .await
         .unwrap();
     assert_eq!(saved, vec![3; 96000]);
+    while let Ok(B::Text(msg)) = rx.try_recv() {
+        let frame: Value = serde_json::from_str(&msg).unwrap();
+        assert!(frame.get("pcm").is_none() && frame["state"] != "Paused");
+    }
+}
+
+#[tokio::test]
+async fn continuous_recording_checks_spoken_years_before_saving_the_take() {
+    let db = delivery_db().await;
+    let (out, mut rx) = mpsc::channel(16);
+    let mut story = Story {
+        id: "probe".into(),
+        continuous: true,
+        direct_reading: true,
+        model: ONE.into(),
+        ..Default::default()
+    };
+    let script = "सन् 1834 में लोग यहाँ आए। उन्होंने एक नया नगर बसाया। सन् 1865 में वहाँ पहला स्कूल खुला।";
+    let spoken = script
+        .replace("1834", "अठारह सौ चौंतीस")
+        .replace("1865", "अट्ठारह सौ पैंसठ");
+    story.script = script.into();
+    story.prepare_reading();
+    story.sent_at = None;
+    story.words = spoken.replace("चौंतीस", "पैंतीस");
+    story.pcm = vec![5; 96000];
+    story.finish(&db, &out).await.unwrap();
+    assert_eq!((story.n, story.retry), (0, 1));
+    assert!(story.pcm.is_empty());
+    story.script = script.into();
+    assert_eq!(story.prepare_reading()["script"], script);
+    story.sent_at = None;
+    story.words = spoken;
+    story.pcm = vec![8; 96000];
+    story.finish(&db, &out).await.unwrap();
+    assert_eq!((story.n, story.retry), (1, 0));
+    assert!(!story.section_retried);
+    let saved: Vec<u8> = sqlx::query_scalar("SELECT pcm FROM parts WHERE n=0 AND verified=1")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(saved, vec![8; 96000]);
     while let Ok(B::Text(msg)) = rx.try_recv() {
         let frame: Value = serde_json::from_str(&msg).unwrap();
         assert!(frame.get("pcm").is_none() && frame["state"] != "Paused");
@@ -1507,6 +1592,50 @@ async fn continuous_renders_holes_before_any_playback_and_remembers_a_seek() {
 }
 
 #[tokio::test]
+async fn fast_verified_reading_fits_the_request_and_keeps_the_same_clock_after_resume() {
+    let db = delivery_db().await;
+    sqlx::query("UPDATE jobs SET continuous=1,minutes=4")
+        .execute(&db)
+        .await
+        .unwrap();
+    // Section lengths measured in a live four-minute Hindi narration.
+    let lengths = [1_037_522usize, 1_134_722, 1_169_764, 1_176_963];
+    for (n, samples) in lengths.iter().enumerate() {
+        sqlx::query("INSERT OR REPLACE INTO parts(job,n,script,voice,samples,pcm,verified) VALUES('probe',?,'test',?,?,zeroblob(?),1)")
+            .bind(n as i64).bind(ONE).bind(*samples as i64).bind((2*samples) as i64)
+            .execute(&db).await.unwrap();
+    }
+    let (out, mut rx) = mpsc::channel(16);
+    let mut s = Story {
+        id: "probe".into(),
+        model: ONE.into(),
+        continuous: true,
+        ..Default::default()
+    };
+    s.advance_render(&db, &out).await.unwrap();
+    let frame = rx.try_recv().unwrap();
+    let first: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    let seconds = first["durationSeconds"].as_f64().unwrap();
+    assert!((216.0..=240.0).contains(&seconds), "only {seconds} seconds");
+    let ratio = first["ratio"].as_f64().unwrap();
+    let mut heard = 0usize;
+    for (i, samples) in lengths.into_iter().enumerate() {
+        assert!((first["starts"][i].as_f64().unwrap() * 24000. - heard as f64).abs() < 0.01);
+        heard += timing::fitted_samples(samples, ratio);
+    }
+    assert!((seconds * 24000. - heard as f64).abs() < 0.01);
+    while rx.try_recv().is_ok() {}
+    s.resume_continuous(&db, &out, 2, 12000, false)
+        .await
+        .unwrap();
+    let frame = rx.try_recv().unwrap();
+    let resume: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(resume["base"], 12000);
+    assert_eq!(first["starts"], resume["starts"]);
+    assert_eq!(first["ratio"], resume["ratio"]);
+}
+
+#[tokio::test]
 async fn tempo_worker_yields_to_pause_and_cannot_leak_into_a_new_replay() {
     let db = delivery_db().await;
     sqlx::query("UPDATE jobs SET continuous=1,minutes=2,ratio=1.1")
@@ -1637,6 +1766,8 @@ fn only_explicit_pause_commands_interrupt_continuous_audio() {
         "stop the story!",
         "एक मिनट रुको।",
         "Please pause the narration",
+        "Please pause the story now.",
+        "Stop now, please!",
     ] {
         assert!(continuous::pause_request(text), "{text}");
     }
@@ -1648,6 +1779,8 @@ fn only_explicit_pause_commands_interrupt_continuous_audio() {
         "don't stop",
         "bus stop",
         "how do I pause?",
+        "Don't stop the story now.",
+        "Should we pause the story now?",
         "आगे सुनाओ",
     ] {
         assert!(!continuous::pause_request(text), "{text}");

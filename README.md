@@ -85,7 +85,7 @@ The selected NVIDIA model chooses each action for web questions, news, scripture
 3. The agent sees candidate IDs, publishers, titles and excerpts. It can open up to four IDs together. Rust retrieves the selected public pages and returns ranked passages and same-publisher links with fresh IDs. The agent can follow links across successive steps, change terms or switch search tools. It cannot supply arbitrary URLs, execute shell commands or use a logged-in browser.
 4. The model selects up to five successfully read sources for writing. Search snippets and unreadable pages cannot be selected. A missing or invalid selection stops the task with an explanation. Readability does not guarantee factual accuracy. Check the returned source links and dates.
 
-By default each request permits ten model decisions including the final source selection, three searches, nine page opens and 75 seconds of research. A page has 14 seconds. Writing and speech take additional time. A factual story also undergoes a separate coverage review at source selection. Each decision uses NVIDIA inference and a truncated response can require a retry. Use Stop task for a pending lookup or Cancel Story for a writing job. Diagnostics records action types without queries, page text or URLs.
+By default each research attempt permits ten decisions including the final source selection, three searches, nine page opens and 75 seconds of research. An interrupted writer can resume from pages opened within the last 30 minutes, retaining the search and page counts. When a short retelling lacks detail for the requested duration, the writer can look for a fuller account once. A page has 14 seconds. Checking the saved pages for a story is a separate writer step with a 180-second limit for the two checks together. It cannot extend the time for fetching more pages. Writing and speech take additional time. A factual story also undergoes a separate coverage review at source selection. Each decision uses NVIDIA inference and a truncated response can require a retry. Use Stop task for a pending lookup or Cancel Story for a writing job. Diagnostics records action types without queries, page text or URLs.
 
 ### Reading JavaScript and PDF sources
 
@@ -115,6 +115,17 @@ For an uninterrupted test with real providers, set Playback to Continuous. In th
 
 To test recording and playback separately from writing, use an isolated test profile with a uniquely titled, unplayed 20-minute Continuous story, a reviewed manuscript and at least one section left to record. Set `KATHA_TEST_JOB` to its job ID and run `node tests/live20.mjs --saved-fiction`. The test opens **Prepare audio** or **Resume recording** in History and uses the selected Gemini model. It keeps the story and recording, advances the listening position and checks that no new job was submitted. This mode uses Gemini quota and does not require another NVIDIA writing request.
 
+For researched stories the same opt-in Chromium test also accepts the following options.
+
+| Option | Action |
+| --- | --- |
+| `--four` | Submit a four-minute Hindi retelling and check the sources and complete playback. |
+| `--true-story` | Submit a new 20-minute Hindi biography request. |
+| `--saved-researched` | Record and listen to a reviewed, unplayed story identified by `KATHA_TEST_JOB`. |
+| `--retry-researched` | Select an unpublished failed job by `KATHA_TEST_JOB`, retry writing in History and follow it through the ending. |
+
+Use an isolated profile for History tests. Add `--four` to either History option for a four-minute job. These tests advance the cursor and keep the story. The harness checks for one ending, ordered sections, complete pre-recording, measured playback time, continuity of the sample positions and verifiable source passages.
+
 ### Interrupted narration and retry
 
 Say “थोड़ा रुको” or ask a question. To continue, say “जहाँ रुके थे वहीं से आगे सुनाओ”. The application saves the latency-adjusted playback cursor. Migration 0005 adds storage for interrupted assistant audio and the aligned output transcript prefix. The private story database removes those fields after a complete reading or story deletion. They contain no microphone samples. Replay stays with the voice model that generated the audio.
@@ -141,7 +152,7 @@ The normal mode starts a new story from a spoken request. The harness measures r
 
 During an unmuted call the worklet keeps sampling speech while it renders the selected Gemini voice. The browser reports a latency-adjusted section and sample position. Katha stores output transcript alignment markers and per-section progress, so an interrupted question can include part of the current section. The mapping is approximate. Sections without playback observations are excluded. Script verification compares the provider transcript with the intended text and tolerates isolated transcription variations.
 
-Gemini passes source, kind, language, style, audience, pace and constraints when known. A story job keeps these preferences and the writer selected at acceptance. Original fiction bypasses web retrieval. For a factual series NVIDIA plans the full arc, then writes individual scenes. Its editor chooses supporting passage IDs and Rust resolves them against the retrieved pages. The Sources sheet shows the edition label, excerpt and validated locator where available. One-minute stories use an indexed source list. An ID check proves the source exists, not that every interpretation is correct.
+Gemini passes source, kind, language, style, audience, pace and constraints when known. A story job keeps these preferences and the writer selected at acceptance. Original fiction bypasses web retrieval. For a longer factual story NVIDIA builds a timeline, writes the scenes in order, checks the evidence and reviews the whole manuscript before any section can play. Rust validates citations against the retrieved passages. The Sources sheet shows the edition label, excerpt and validated locator where available. The checks can miss factual or interpretive errors.
 
 To provide your own material, open Keyboard during a call, expand Use my own text and paste text or choose a UTF-8 .txt or .md file. Enter the instruction and duration in Message. The limit is 48,000 UTF-8 bytes. Retellings use the selected writer and skip web search. For a reading, select both the word-for-word option and the best-effort consent box. Rust preserves the words without sending them through the rewriting step. Allow sufficient time, at most 220 words per requested minute. The selected Live model can still omit or change words. Exact timing and verbatim speech cannot be guaranteed. Delete the history item to remove its reference, scripts, notes and cached audio from the application database.
 
